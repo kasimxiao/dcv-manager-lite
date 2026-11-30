@@ -130,8 +130,64 @@
 ### 4.1 前提条件
 - AWS 账号，部署人具有管理员权限（需要创建 IAM 策略 / 角色、CloudFront、Cognito 等）。
 - 本机：AWS CLI v2（已配置凭证）、`bash`、`tar`、`python3`、`curl`。
-- 一个 DCV 服务器快照（AMI），带标签 `dcv-snapshot=true`。可以用 `provisioning/dcv-bootstrap.ps1` 从 Windows 基础镜像新建一台 DCV 服务器，装好软件后在平台「运维操作 → 创建快照」生成；也可以把已有镜像打上该标签。
+- 一个 DCV 服务器镜像（AMI），要求见 [4.1.1](#411-镜像ami的要求)。
 - 目标区域需有 G 系列 vCPU 配额：g6f.xlarge 每台 4 vCPU，g6f.2xlarge 每台 8 vCPU。
+
+### 4.1.1 镜像（AMI）的要求
+平台只在「快照与镜像」中列出、并只从满足以下条件的镜像创建服务器：
+
+| 条件 | 说明 |
+|------|------|
+| 标签 `dcv-snapshot=true` | **必需**。平台按这个标签筛选镜像（可用环境变量 `DCV_SNAPSHOT_TAG_KEY` / `DCV_SNAPSHOT_TAG_VALUE` 修改）。平台自己创建的快照会自动打上 |
+| 属于本账号 | 只列出本账号拥有的镜像。别人共享给你的 AMI 要先 `copy-image` 复制一份到本账号，再打标签 |
+| 在平台管理的区域 | 镜像是区域级资源。要在其他区域使用，用「复制到区域」（管理员） |
+| 镜像内容 | Windows Server（2019/2022）、NVIDIA **GRID** 驱动（g6f 的分片显卡只支持 GRID 驱动）、Amazon DCV Server（默认安装路径）、SSM Agent、标准用户 `dcvuser` 及开机自动 console 会话。`provisioning/dcv-bootstrap.ps1` 会自动装好这些 |
+| 系统盘 | 新服务器的系统盘取「设置中的默认大小（60 GB）」与「镜像快照大小」中较大的一个 |
+
+给已有镜像打标签：
+```bash
+aws ec2 create-tags --region eu-central-1 --resources ami-xxxxxxxx \
+  --tags Key=dcv-snapshot,Value=true Key=Name,Value=DCV标准镜像
+```
+
+获取镜像的两种方式：
+1. 用 `provisioning/dcv-bootstrap.ps1`（见 `provisioning/README.md`）从 Windows 基础镜像新建一台 DCV 服务器，装好业务软件，给它打上 `dcv=true` 纳管后，在平台「运维操作 → 创建快照」生成。
+2. 已有装好 DCV 的镜像：确认满足上表后打上 `dcv-snapshot=true` 标签。
+
+> 用同一镜像创建的服务器，`dcvuser` 和 Administrator 密码都相同。创建后请在平台中逐台「重置 DCV 登录密码」。
+
+### 4.1.2 EC2 被平台纳管的条件
+平台从快照创建的服务器会自动满足以下条件。**手工创建或已有的 EC2** 要纳管，需要逐项满足：
+
+**① 标签（必需）**
+
+| 标签 | 必需 | 作用 |
+|------|:---:|------|
+| `dcv=true` | **是** | 平台只发现、只能操作带这个标签的实例（平台角色的 IAM 策略也以此为条件）。可用 `DCV_TAG_KEY` / `DCV_TAG_VALUE` 修改 |
+| `dcv:project` | 否 | 所属项目。**不设置则只有管理员能看到**，项目负责人看不到 |
+| `dcv:user` | 否 | 分配给哪个桌面用户（平台登录名），一般在平台「用户与角色」中设置 |
+| `Name` / `dcv:assignee` / `dcv:department` / `dcv:note` | 否 | 名称、使用人、部门、备注，可在平台中修改 |
+
+```bash
+aws ec2 create-tags --region eu-central-1 --resources i-xxxxxxxx \
+  --tags Key=dcv,Value=true Key=dcv:project,Value=设计中心
+```
+打上 `dcv=true` 后刷新服务器列表即可看到（实例需在平台管理的区域内）。
+
+**② 主机与网络**
+
+| 条件 | 说明 | 不满足时 |
+|------|------|------|
+| Windows + Amazon DCV Server | DCV 安装在默认路径 `C:\Program Files\NICE\DCV\Server`，监听 8443 | 巡检显示 DCV 服务异常 |
+| **SSM Agent 已安装且在线** | AWS 官方 Windows AMI 已预装。需要实例角色带 `AmazonSSMManagedInstanceCore`，且主机能访问 SSM 服务（出站 443；私有子网无 NAT 时需建 `ssm`、`ssmmessages`、`ec2messages` 三个 VPC 终端节点）。服务器详情中「SSM 代理」应显示「在线」 | 只能开关机、改机型、改标签；**DCV 权限下发、巡检、重置 DCV 密码、开机自动应用模板、显卡自检全部不可用** |
+| 实例角色可读 DCV 授权 | EC2 上 DCV 免费授权，但角色需能读取 `s3:GetObject arn:aws:s3:::dcv-license.<区域>/*`。初始化向导新建的 `dcv-instance-role` 已带；用自己的角色需手工添加 | 巡检显示授权异常，客户端连接受限 |
+| 会话属主是标准用户 | 默认 `dcvuser`（`DCV_DEFAULT_OWNER`），**不能是管理员**，否则用户可以自行改掉 DCV 权限 | 巡检告警「会话属主为管理员」 |
+| NVIDIA GRID 驱动 | 从 `s3://ec2-windows-nvidia-drivers` 获取 | 巡检显示显卡异常 |
+| 安全组 | 入站 8443 TCP + UDP（来源建议限定为公司出口 IP）；出站 443（SSM、AWS API、DCV 授权）。不需要开放 RDP | 客户端连不上 / SSM 离线 |
+| 公网 IP | 平台按公网 IP 生成连接地址 `https://<公网IP>:8443`。只走内网（VPN / 专线）时连接地址不显示，需用户自行使用私网 IP | 「连接」按钮不显示 |
+| 机型 | 平台只允许改成 / 新建 g6f.xlarge、g6f.2xlarge。其他机型的已有实例也能纳管和开关机，但改机型时只能选这两种 | — |
+
+> 平台的 IAM 权限只能管理名称以 `dcv-` 开头的实例角色。用初始化向导新建的 `dcv-instance-role` 最省事；用其他名称的已有角色时，DCV 授权策略要自己添加，向导也会把它标记为不符合条件。
 
 ### 4.2 方式 A / B：新建平台服务器
 ```bash
