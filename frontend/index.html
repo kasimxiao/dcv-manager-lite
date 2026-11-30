@@ -1,0 +1,1737 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>DCV 管理平台（精简版）</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230284c7'/%3E%3Crect x='7' y='9' width='18' height='12' rx='2' fill='none' stroke='white' stroke-width='2'/%3E%3Cpath d='M12 25h8' stroke='white' stroke-width='2'/%3E%3C/svg%3E" />
+<script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone@7.26.4/babel.min.js"></script>
+<script src="https://cdn.tailwindcss.com/3.4.16"></script>
+<style>
+  body { background:#0b1120; }
+  .scrollbar::-webkit-scrollbar{width:8px;height:8px}
+  .scrollbar::-webkit-scrollbar-thumb{background:#334155;border-radius:4px}
+  th { font-weight:500; }
+  .row-sel { background: rgba(14,165,233,.08); }
+</style>
+</head>
+<body class="text-slate-100">
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useCallback, useMemo, useRef } = React;
+
+// ============================================================
+// 基础：接口、格式化、会话
+// ============================================================
+let TOKEN = localStorage.getItem("dcv_token") || "";
+let ME = JSON.parse(localStorage.getItem("dcv_me") || "null");
+const RANK = { desktop: 0, lead: 1, admin: 2 };
+const ROLE_ZH = { desktop: "桌面用户", lead: "项目负责人", admin: "管理员" };
+const ROLES = ["admin", "lead", "desktop"];
+const can = (r) => ME && RANK[ME.role] >= RANK[r];
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+  if (TOKEN) { headers["Authorization"] = "Bearer " + TOKEN; headers["X-Auth-Token"] = TOKEN; }
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  if (res.status === 401) { logout(); throw new Error("登录已过期，请重新登录"); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : ("请求失败 " + res.status));
+  return data;
+}
+const post = (p, b) => api(p, { method: "POST", body: JSON.stringify(b || {}) });
+const put = (p, b) => api(p, { method: "PUT", body: JSON.stringify(b || {}) });
+const del = (p) => api(p, { method: "DELETE" });
+function logout() { TOKEN = ""; ME = null; localStorage.removeItem("dcv_token"); localStorage.removeItem("dcv_me"); window.dispatchEvent(new Event("dcv-logout")); }
+
+const fmtT = (v) => { if (!v) return "—"; const d = typeof v === "number" ? new Date(v * 1000) : new Date(v); return d.toLocaleString("zh-CN", { hour12: false }); };
+const fmtRel = (ts) => { if (!ts) return "—"; const s = Math.max(0, Date.now() / 1000 - ts); if (s < 60) return "刚刚"; if (s < 3600) return Math.floor(s / 60) + " 分钟前"; if (s < 86400) return Math.floor(s / 3600) + " 小时前"; return Math.floor(s / 86400) + " 天前"; };
+function fmtDur(sec) { if (sec === null || sec === undefined) return "—"; sec = Math.max(0, Math.floor(sec)); const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60); const p = []; if (d) p.push(d + "天"); if (h || d) p.push(h + "小时"); p.push(m + "分"); return p.join(""); }
+const uptimeOf = (inst) => inst.state === "running" && inst.running_since ? fmtDur((Date.now() - new Date(inst.running_since)) / 1000) : "—";
+const gib = (mib) => mib ? (mib / 1024).toFixed(mib % 1024 === 0 ? 0 : 1) + " GiB" : "—";
+const pct = (a, b) => (a !== null && a !== undefined && b) ? Math.round(a * 100 / b) : null;
+
+// ============================================================
+// 通用组件
+// ============================================================
+function Btn({ children, onClick, color = "slate", disabled, small, title, type }) {
+  const c = { slate: "bg-slate-700 hover:bg-slate-600", green: "bg-emerald-600 hover:bg-emerald-500", red: "bg-rose-600 hover:bg-rose-500", amber: "bg-amber-600 hover:bg-amber-500", blue: "bg-sky-600 hover:bg-sky-500", indigo: "bg-indigo-600 hover:bg-indigo-500", ghost: "bg-transparent hover:bg-slate-800 border border-slate-700" };
+  return <button type={type||"button"} title={title} onClick={onClick} disabled={disabled} className={`${c[color]} ${small ? "px-2.5 py-1 text-xs" : "px-3.5 py-1.5 text-sm"} rounded-lg font-medium disabled:opacity-40 disabled:cursor-not-allowed transition whitespace-nowrap`}>{children}</button>;
+}
+
+function Modal({ title, onClose, children, width = "max-w-xl", footer }) {
+  useEffect(() => { const h = (e) => e.key === "Escape" && onClose(); window.addEventListener("keydown", h); return () => window.removeEventListener("keydown", h); }, [onClose]);
+  return (
+    <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onMouseDown={onClose}>
+      <div className={`bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl ${width} w-full max-h-[90vh] flex flex-col`} onMouseDown={e => e.stopPropagation()}>
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-700">
+          <h3 className="font-semibold">{title}</h3>
+          <button onClick={onClose} className="text-slate-400 hover:text-white text-xl leading-none">×</button>
+        </div>
+        <div className="p-5 overflow-y-auto scrollbar">{children}</div>
+        {footer && <div className="px-5 py-3 border-t border-slate-700 flex justify-end gap-2">{footer}</div>}
+      </div>
+    </div>
+  );
+}
+
+function Drawer({ title, sub, onClose, children }) {
+  useEffect(() => { const h = (e) => e.key === "Escape" && onClose(); window.addEventListener("keydown", h); return () => window.removeEventListener("keydown", h); }, [onClose]);
+  return (
+    <div className="fixed inset-0 z-40 flex justify-end bg-black/40" onMouseDown={onClose}>
+      <div className="w-full max-w-3xl h-full bg-slate-900 border-l border-slate-700 flex flex-col shadow-2xl" onMouseDown={e => e.stopPropagation()}>
+        <div className="flex items-start justify-between px-5 py-4 border-b border-slate-700">
+          <div className="min-w-0"><div className="font-semibold text-lg truncate">{title}</div>{sub && <div className="text-xs text-slate-500 mt-0.5">{sub}</div>}</div>
+          <button onClick={onClose} className="text-slate-400 hover:text-white text-2xl leading-none ml-3">×</button>
+        </div>
+        <div className="flex-1 overflow-y-auto scrollbar">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+// 全局提示与确认
+const Toast = { push: () => {} };
+function Toasts() {
+  const [items, setItems] = useState([]);
+  useEffect(() => { Toast.push = (msg, kind = "ok") => { const id = Math.random(); setItems(x => [...x, { id, msg, kind }]); setTimeout(() => setItems(x => x.filter(i => i.id !== id)), kind === "err" ? 7000 : 3500); }; }, []);
+  return <div className="fixed bottom-5 right-5 z-[60] space-y-2 w-96">{items.map(t =>
+    <div key={t.id} className={`px-4 py-2.5 rounded-lg shadow-lg text-sm border ${t.kind === "err" ? "bg-rose-950 border-rose-700 text-rose-200" : t.kind === "warn" ? "bg-amber-950 border-amber-700 text-amber-200" : "bg-emerald-950 border-emerald-700 text-emerald-200"}`}>{t.msg}</div>)}</div>;
+}
+const ok = (m) => Toast.push(m, "ok"), fail = (m) => Toast.push(m, "err"), warn = (m) => Toast.push(m, "warn");
+
+const Confirm = { ask: () => Promise.resolve(false) };
+function ConfirmHost() {
+  const [st, setSt] = useState(null); const [typed, setTyped] = useState("");
+  useEffect(() => { Confirm.ask = (o) => new Promise(res => { setTyped(""); setSt({ ...o, res }); }); }, []);
+  if (!st) return null;
+  const close = (v) => { st.res(v); setSt(null); };
+  const blocked = st.typeToConfirm && typed !== st.typeToConfirm;
+  return (
+    <Modal title={st.title || "请确认"} onClose={() => close(false)} footer={<>
+      <Btn onClick={() => close(false)}>取消</Btn>
+      <Btn color={st.danger ? "red" : "blue"} disabled={blocked} onClick={() => close(true)}>{st.okText || "确认"}</Btn></>}>
+      <div className="text-sm text-slate-300 whitespace-pre-line">{st.message}</div>
+      {st.list && st.list.length > 0 && <div className="mt-3 max-h-40 overflow-y-auto scrollbar bg-slate-950 border border-slate-700 rounded-lg p-2 text-xs text-slate-400">{st.list.join("、")}</div>}
+      {st.typeToConfirm && <div className="mt-4"><div className="text-xs text-slate-400 mb-1">请输入 <span className="font-mono text-amber-300">{st.typeToConfirm}</span> 以确认</div>
+        <input autoFocus value={typed} onChange={e => setTyped(e.target.value)} className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 font-mono" /></div>}
+    </Modal>
+  );
+}
+
+const Input = (p) => <input {...p} className={"bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-sm outline-none focus:border-sky-500 disabled:opacity-50 " + (p.className || "")} />;
+const Select = ({ children, ...p }) => <select {...p} className={"bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-sm outline-none focus:border-sky-500 " + (p.className || "")}>{children}</select>;
+const Field = ({ label, children, hint }) => <label className="block"><div className="text-xs text-slate-400 mb-1">{label}</div>{children}{hint && <div className="text-[11px] text-slate-500 mt-1">{hint}</div>}</label>;
+
+// ============================================================
+// 状态徽标
+// ============================================================
+const STATE = { running: ["运行中", "bg-emerald-500"], stopped: ["已停止", "bg-slate-500"], pending: ["启动中", "bg-amber-400 animate-pulse"], stopping: ["停止中", "bg-amber-400 animate-pulse"], "shutting-down": ["删除中", "bg-rose-400 animate-pulse"] };
+const StateDot = ({ state }) => { const [t, c] = STATE[state] || [state, "bg-slate-500"]; return <span className="inline-flex items-center gap-1.5 whitespace-nowrap"><span className={`w-2 h-2 rounded-full ${c}`} />{t}</span>; };
+const HEALTH = { ok: ["正常", "text-emerald-300 bg-emerald-500/10 border-emerald-500/30"], warn: ["警告", "text-amber-300 bg-amber-500/10 border-amber-500/30"], critical: ["严重", "text-rose-300 bg-rose-500/10 border-rose-500/40"], unknown: ["未知", "text-slate-400 bg-slate-500/10 border-slate-600"] };
+const COMP = { compliant: ["合规", "text-emerald-300 bg-emerald-500/10 border-emerald-500/30"], drift: ["配置偏离", "text-amber-300 bg-amber-500/10 border-amber-500/30"], unmanaged: ["未配置", "text-slate-300 bg-slate-500/10 border-slate-600"], unknown: ["—", "text-slate-500 border-transparent"] };
+const Pill = ({ map, k, title }) => { const [t, c] = map[k] || [k, ""]; return <span title={title} className={`px-1.5 py-0.5 rounded border text-[11px] whitespace-nowrap ${c}`}>{t}</span>; };
+const LEVEL = { "低": "text-emerald-300 border-emerald-500/40", "中": "text-sky-300 border-sky-500/40", "高": "text-amber-300 border-amber-500/40", "最高": "text-rose-300 border-rose-500/40" };
+const LevelTag = ({ level }) => level ? <span className={`text-[10px] px-1 rounded border ${LEVEL[level] || "text-slate-400 border-slate-600"}`}>{level}</span> : null;
+const RULE = { allow: ["允许", "text-emerald-300"], disallow: ["默认禁止", "text-amber-300"], deny: ["强制禁止", "text-rose-300"] };
+
+function Bar({ value, warnAt = 80, critAt = 92 }) {
+  if (value === null || value === undefined) return <span className="text-slate-600">—</span>;
+  const c = value >= critAt ? "bg-rose-500" : value >= warnAt ? "bg-amber-500" : "bg-sky-500";
+  return <div className="flex items-center gap-1.5 min-w-[70px]"><div className="flex-1 h-1.5 bg-slate-800 rounded"><div className={`h-1.5 rounded ${c}`} style={{ width: Math.min(100, value) + "%" }} /></div><span className="text-[11px] text-slate-400 w-8 text-right">{value}%</span></div>;
+}
+
+// 可复用：按项目多选服务器（用于应用模板等）
+function ServerPicker({ servers, value, onChange, filter }) {
+  const [q, setQ] = useState("");
+  const list = servers.filter(s => (!filter || filter(s)) && (!q || [s.name, s.instance_id, s.project, s.assignee, s.department].join(" ").toLowerCase().includes(q.toLowerCase())));
+  const groups = {}; list.forEach(s => { (groups[s.project || "未分配项目"] = groups[s.project || "未分配项目"] || []).push(s); });
+  const toggle = (ids, on) => { const set = new Set(value); ids.forEach(i => on ? set.add(i) : set.delete(i)); onChange([...set]); };
+  return (
+    <div className="border border-slate-700 rounded-lg">
+      <div className="flex items-center gap-2 p-2 border-b border-slate-700">
+        <Input placeholder="搜索名称、使用人、部门" value={q} onChange={e => setQ(e.target.value)} className="flex-1" />
+        <Btn small onClick={() => toggle(list.map(s => s.instance_id), true)}>全选结果</Btn>
+        <Btn small onClick={() => onChange([])}>清空</Btn>
+        <span className="text-xs text-slate-400 whitespace-nowrap">已选 {value.length} 台</span>
+      </div>
+      <div className="max-h-56 overflow-y-auto scrollbar p-2 space-y-2">
+        {Object.keys(groups).sort().map(g => {
+          const ids = groups[g].map(s => s.instance_id); const all = ids.every(i => value.includes(i));
+          return <div key={g}>
+            <label className="flex items-center gap-2 text-xs text-slate-400 mb-1 cursor-pointer"><input type="checkbox" checked={all} onChange={e => toggle(ids, e.target.checked)} />{g}（{ids.length}）</label>
+            <div className="grid grid-cols-2 gap-1 pl-5">{groups[g].map(s =>
+              <label key={s.instance_id} className={`flex items-center gap-2 px-2 py-1 rounded text-sm cursor-pointer ${value.includes(s.instance_id) ? "bg-sky-600/20" : "hover:bg-slate-800"}`}>
+                <input type="checkbox" checked={value.includes(s.instance_id)} onChange={e => toggle([s.instance_id], e.target.checked)} />
+                <span className="truncate">{s.name || s.instance_id}</span>{s.assignee && <span className="text-[11px] text-slate-500 truncate">{s.assignee}</span>}
+              </label>)}</div>
+          </div>;
+        })}
+        {list.length === 0 && <div className="text-center text-slate-500 text-sm py-4">没有匹配的服务器</div>}
+      </div>
+    </div>
+  );
+}
+
+// 说明图标：悬停或点击显示浮层（固定定位，不会被弹窗滚动区域裁剪）
+function InfoTip({ text, title }) {
+  const [pos, setPos] = useState(null); const ref = useRef(null);
+  if (!text) return null;
+  const show = () => { const r = ref.current.getBoundingClientRect(); const w = 288;
+    const left = Math.max(8, Math.min(r.left + r.width / 2 - w / 2, window.innerWidth - w - 8));
+    const below = r.bottom + 160 < window.innerHeight; setPos({ left, top: below ? r.bottom + 6 : null, bottom: below ? null : window.innerHeight - r.top + 6, w }); };
+  return <span ref={ref} onMouseEnter={show} onMouseLeave={() => setPos(null)} onClick={(e) => { e.stopPropagation(); pos ? setPos(null) : show(); }}
+    className="inline-flex items-center justify-center w-4 h-4 rounded-full border border-slate-600 text-[10px] leading-none text-slate-400 hover:text-sky-300 hover:border-sky-400 cursor-help shrink-0 select-none" aria-label="说明">?
+    {pos && <span style={{ position: "fixed", left: pos.left, top: pos.top ?? "auto", bottom: pos.bottom ?? "auto", width: pos.w, zIndex: 100 }}
+      className="block bg-slate-950 border border-slate-600 rounded-lg shadow-xl px-3 py-2 text-xs text-slate-200 leading-relaxed whitespace-normal text-left font-normal cursor-default">
+      {title && <span className="block font-medium text-slate-100 mb-1">{title}</span>}{text}</span>}
+  </span>;
+}
+const DESC_KEY = "dcv_perm_desc";
+// 规则取值图例
+function RuleLegend({ features }) {
+  const d = (features && features.rule_desc) || {};
+  return <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500">{["allow", "disallow", "deny"].map(k =>
+    <span key={k}><span className={RULE[k][1]}>{RULE[k][0]}</span>：{d[k] || ""}</span>)}</div>;
+}
+
+// 权限规则编辑器（模板与单台自定义共用）
+function PermEditor({ features, spec, onChange, readOnly }) {
+  const [showDesc, setShowDesc] = useState(() => localStorage.getItem(DESC_KEY) !== "0");
+  const toggleDesc = (v) => { setShowDesc(v); localStorage.setItem(DESC_KEY, v ? "1" : "0"); };
+  const setAll = (r) => { const n = {}; features.groups.forEach(g => g.features.forEach(f => n[f.key] = r)); ["display", "keyboard", "mouse", "pointer"].forEach(k => n[k] = "allow"); onChange(n); };
+  return (
+    <div>
+      <div className="flex flex-wrap items-center gap-2 mb-3">
+        <label className="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer select-none">
+          <input type="checkbox" checked={showDesc} onChange={e => toggleDesc(e.target.checked)} />显示权限说明
+        </label>
+        {!readOnly && <div className="flex gap-2 ml-auto">
+          <Btn small color="ghost" onClick={() => setAll("allow")}>全部允许</Btn>
+          <Btn small color="ghost" onClick={() => setAll("disallow")}>全部默认禁止</Btn>
+          <Btn small color="ghost" onClick={() => setAll("deny")}>全部强制禁止</Btn>
+        </div>}
+      </div>
+      <div className="grid md:grid-cols-2 gap-3">
+        {features.groups.map(g => (
+          <div key={g.group} className="bg-slate-800/40 border border-slate-700 rounded-xl p-3">
+            <div className="flex items-center gap-1.5 text-xs font-medium text-slate-400">{g.group}{!showDesc && <InfoTip title={g.group} text={g.desc} />}</div>
+            {showDesc && g.desc && <div className="text-[11px] text-slate-500 mt-0.5">{g.desc}</div>}
+            <div className={`mt-2 ${showDesc ? "space-y-2" : "space-y-1"}`}>{g.features.map(f => {
+              const r = spec[f.key] || "allow";
+              return <div key={f.key}>
+                <div className="flex items-center justify-between gap-2 text-sm">
+                  <span className="flex items-center gap-1.5 min-w-0"><span className="truncate">{f.label}</span>{!showDesc && <InfoTip title={f.label} text={f.desc} />}
+                    {f.min_version && <span className="text-[10px] text-slate-500 shrink-0" title={`需要 DCV ${f.min_version} 及以上版本`}>≥{f.min_version}</span>}</span>
+                  {readOnly ? <span className={`text-xs shrink-0 ${RULE[r][1]}`}>{RULE[r][0]}</span> :
+                    <select value={r} onChange={e => onChange({ ...spec, [f.key]: e.target.value })} className={`shrink-0 bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-xs ${RULE[r][1]}`}>
+                      <option value="allow">允许</option><option value="disallow">默认禁止</option><option value="deny">强制禁止</option>
+                    </select>}
+                </div>
+                {showDesc && f.desc && <div className="text-[11px] text-slate-500 leading-relaxed mt-0.5 pr-24">{f.desc}</div>}
+              </div>;
+            })}</div>
+          </div>
+        ))}
+      </div>
+      <div className="mt-3"><RuleLegend features={features} /></div>
+    </div>
+  );
+}
+// ============================================================
+// 服务器列表
+// ============================================================
+const COLS_KEY = "dcv_cols";
+// 常用区域中文名（未列出的直接显示区域代码）
+const REGION_ZH = { "eu-central-1": "法兰克福", "eu-west-1": "爱尔兰", "eu-west-2": "伦敦", "eu-west-3": "巴黎", "eu-north-1": "斯德哥尔摩", "eu-south-1": "米兰",
+  "us-east-1": "弗吉尼亚北部", "us-east-2": "俄亥俄", "us-west-1": "加利福尼亚北部", "us-west-2": "俄勒冈", "ca-central-1": "加拿大中部", "sa-east-1": "圣保罗",
+  "ap-northeast-1": "东京", "ap-northeast-2": "首尔", "ap-northeast-3": "大阪", "ap-southeast-1": "新加坡", "ap-southeast-2": "悉尼", "ap-south-1": "孟买",
+  "ap-east-1": "香港", "me-central-1": "阿联酋", "il-central-1": "特拉维夫", "af-south-1": "开普敦" };
+const regionName = (r) => r ? (REGION_ZH[r] ? `${REGION_ZH[r]}（${r}）` : r) : "—";
+const regionShort = (r) => REGION_ZH[r] || r || "—";
+const multiRegion = () => !!(CFG && CFG.regions && CFG.regions.length > 1);
+// 机型单价（美元/小时，Windows 按需价格；不含磁盘、公网 IP 与流量）
+let PRICES = {};
+const WORK_HOURS = 176;   // 每天 8 小时 × 22 个工作日
+const FULL_HOURS = 730;
+const priceOf = (region, type) => { const r = PRICES[region || (CFG && CFG.region)] || {}; return r[type] ?? null; };
+const usd = (v, d = 2) => v == null ? "—" : "$" + (v >= 100 ? Math.round(v).toLocaleString() : v.toFixed(d));
+const hourly = (p) => p == null ? "暂无报价" : `$${p.toFixed(3)}/小时`;
+const diffPct = (p, base) => (p == null || !base) ? "" : (p === base ? "" : `${p > base ? "+" : ""}${Math.round((p / base - 1) * 100)}%`);
+function PriceTag({ region, type, base, compact }) {
+  const p = priceOf(region, type); if (p == null) return <span className="text-[11px] text-slate-500">暂无报价</span>;
+  const b = base ? priceOf(region, base) : null; const d = diffPct(p, b);
+  return <span className="text-[11px] text-slate-400 whitespace-nowrap" title={`按需价格（Windows）：${hourly(p)}；每天 8 小时×22 天约 ${usd(p * WORK_HOURS, 0)}/月，全天运行约 ${usd(p * FULL_HOURS, 0)}/月。不含磁盘、公网 IP 与流量费用。`}>
+    {hourly(p)}{!compact && <> · 约 {usd(p * WORK_HOURS, 0)}/月</>}{d && <span className={`ml-1 ${p > b ? "text-amber-300" : "text-emerald-300"}`}>{d}</span>}</span>;
+}
+
+const ALL_COLS = [
+  ["region", "区域"], ["project", "项目"], ["assignee", "使用人"], ["type", "机型"], ["uptime", "运行时长"], ["conn", "连接"],
+  ["cpu", "CPU"], ["mem", "内存"], ["gpu", "显存"], ["disk", "磁盘"], ["perm", "权限配置"], ["health", "健康"], ["ip", "公网 IP"],
+];
+
+function Summary({ s, setQuick, quick }) {
+  const card = (key, label, value, cls, hint) => (
+    <button onClick={() => setQuick(quick === key ? "" : key)} title={hint}
+      className={`text-left rounded-xl border px-3.5 py-2.5 transition ${quick === key ? "border-sky-500 bg-sky-500/10" : "border-slate-700 bg-slate-900 hover:border-slate-500"}`}>
+      <div className="text-[11px] text-slate-400">{label}</div><div className={`text-xl font-semibold mt-0.5 ${cls || ""}`}>{value}</div>
+    </button>);
+  return (
+    <div className="grid grid-cols-4 lg:grid-cols-8 gap-2.5 mb-4">
+      {card("", "全部服务器", s.total)}
+      {card("running", "运行中", s.running, "text-emerald-300")}
+      {card("stopped", "已停止", s.stopped, "text-slate-300")}
+      {card("connected", "在线连接", s.connections, "text-sky-300", "当前正在连接 DCV 的会话数")}
+      {card("critical", "严重告警", s.critical, s.critical ? "text-rose-400" : "", "DCV 服务停止、没有用户会话、显卡异常等，用户无法使用")}
+      {card("warn", "警告", s.warn, s.warn ? "text-amber-300" : "", "SSM 离线、磁盘不足、用户为管理员等")}
+      {card("drift", "权限不合规", s.drift + s.unmanaged, (s.drift + s.unmanaged) ? "text-amber-300" : "", "主机实际配置与平台不一致、模板有更新或未配置权限")}
+      {card("idle", "闲置", s.idle, s.idle ? "text-violet-300" : "", "运行中但长时间无人连接，建议关机节省费用")}
+    </div>);
+}
+
+function ServersPage({ data, reload, features, templates, openServer }) {
+  const [q, setQ] = useState(""); const [proj, setProj] = useState(""); const [dept, setDept] = useState("");
+  const [tplF, setTplF] = useState(""); const [quick, setQuick] = useState(""); const [regionF, setRegionF] = useState("");
+  const [sel, setSel] = useState([]); const [sort, setSort] = useState(["project", 1]);
+  const [cols, setCols] = useState(() => JSON.parse(localStorage.getItem(COLS_KEY) || "null") || ALL_COLS.map(c => c[0]));
+  const [dlg, setDlg] = useState(null); const [colMenu, setColMenu] = useState(false);
+  useEffect(() => localStorage.setItem(COLS_KEY, JSON.stringify(cols)), [cols]);
+  const all = data ? data.instances : [];
+  const byId = useMemo(() => Object.fromEntries(all.map(i => [i.instance_id, i])), [all]);
+  useEffect(() => setSel(s => s.filter(id => byId[id])), [byId]);
+
+  const list = useMemo(() => {
+    let l = all.filter(i => {
+      if (regionF && i.region !== regionF) return false;
+      if (proj && (i.project || "未分配项目") !== proj) return false;
+      if (dept && i.department !== dept) return false;
+      if (tplF === "__none" && i.perm_mode === "template") return false;
+      if (tplF && tplF !== "__none" && String(i.template && i.template.id) !== tplF) return false;
+      if (quick === "running" && i.state !== "running") return false;
+      if (quick === "stopped" && i.state !== "stopped") return false;
+      if (quick === "connected" && !((i.inspection || {}).connections > 0)) return false;
+      if (quick === "critical" && i.health !== "critical") return false;
+      if (quick === "warn" && i.health !== "warn") return false;
+      if (quick === "drift" && !["drift", "unmanaged"].includes(i.compliance)) return false;
+      if (quick === "idle" && !i.idle) return false;
+      if (q) { const t = [i.name, i.instance_id, i.assignee, i.department, i.project, i.public_ip, i.private_ip, i.note, i.region, REGION_ZH[i.region], i.az].join(" ").toLowerCase(); if (!q.toLowerCase().split(/\s+/).every(w => t.includes(w))) return false; }
+      return true;
+    });
+    const [k, d] = sort; const val = (i) => ({ name: i.name, project: (i.project || "~") + i.name, assignee: i.assignee || "~", state: i.state, uptime: i.running_since || "", health: { critical: 0, warn: 1, ok: 2, unknown: 3 }[i.health], conn: -((i.inspection || {}).connections || 0), type: i.instance_type, region: (i.region || "") + i.az + i.name }[k] ?? i.name);
+    return [...l].sort((a, b) => (val(a) > val(b) ? 1 : val(a) < val(b) ? -1 : 0) * d);
+  }, [all, q, proj, dept, tplF, quick, sort, regionF]);
+
+  const selInst = sel.map(id => byId[id]).filter(Boolean);
+  const allChecked = list.length > 0 && list.every(i => sel.includes(i.instance_id));
+  const toggleAll = () => setSel(allChecked ? sel.filter(id => !list.some(i => i.instance_id === id)) : [...new Set([...sel, ...list.map(i => i.instance_id)])]);
+  const th = (k, label, cls = "") => <th className={`px-2 py-2 text-left cursor-pointer select-none hover:text-slate-200 ${cls}`} onClick={() => setSort([k, sort[0] === k ? -sort[1] : 1])}>{label}{sort[0] === k ? (sort[1] > 0 ? " ↑" : " ↓") : ""}</th>;
+  const show = (c) => cols.includes(c);
+
+  async function batchPower(action) {
+    const zh = { start: "开机", stop: "关机", reboot: "重启" }[action];
+    const eligible = selInst.filter(i => action === "start" ? i.state === "stopped" : i.state === "running");
+    const connected = selInst.filter(i => action !== "start" && (i.inspection || {}).connections > 0);
+    if (!eligible.length) { warn(`所选服务器中没有可${zh}的（${action === "start" ? "需为已停止" : "需为运行中"}）`); return; }
+    const msg = `将对 ${eligible.length} 台服务器执行${zh}` + (selInst.length > eligible.length ? `，另有 ${selInst.length - eligible.length} 台状态不符将跳过` : "") + "。"
+      + (connected.length ? `\n\n注意：${connected.length} 台有用户正在连接，${zh}会中断其工作。` : "");
+    const needType = eligible.length >= 5;
+    if (!await Confirm.ask({ title: `批量${zh}`, message: msg, list: eligible.map(i => i.name || i.instance_id), danger: action !== "start", okText: `确认${zh}`, typeToConfirm: needType ? String(eligible.length) : null })) return;
+    try { const r = await post("/api/jobs/power", { instance_ids: selInst.map(i => i.instance_id), action }); ok(`已创建任务 #${r.job_id}，可在「任务中心」查看进度`); setSel([]); setTimeout(reload, 1500); }
+    catch (e) { fail(e.message); }
+  }
+  async function batchInspect() {
+    try { const r = await post("/api/jobs/inspect", { instance_ids: sel }); ok(`巡检任务 #${r.job_id} 已开始`); setTimeout(reload, 8000); } catch (e) { fail(e.message); }
+  }
+
+  const s = data ? data.summary : null;
+  return (
+    <div>
+      {data && data.region_errors && Object.keys(data.region_errors).length > 0 && <div className="mb-3 bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-2 text-sm text-amber-200">
+        以下区域读取失败，显示的是上次结果：{Object.entries(data.region_errors).map(([r, e]) => `${regionShort(r)}（${e.slice(0, 80)}）`).join("；")}</div>}
+      {s && <Summary s={s} quick={quick} setQuick={setQuick} />}
+      <div className="flex flex-wrap items-center gap-2 mb-3">
+        <Input placeholder="搜索名称、使用人、部门、IP、实例 ID" value={q} onChange={e => setQ(e.target.value)} className="w-72" />
+        {multiRegion() && <Select value={regionF} onChange={e => setRegionF(e.target.value)}><option value="">全部区域</option>{CFG.regions.map(r => <option key={r} value={r}>{regionShort(r)}（{(s && s.regions && s.regions[r] ? s.regions[r].total : 0)} 台）</option>)}</Select>}
+        <Select value={proj} onChange={e => setProj(e.target.value)}><option value="">全部项目</option>{s && s.projects.map(g => <option key={g}>{g}</option>)}{can("admin") && <option value="未分配项目">未分配项目</option>}</Select>
+        <Select value={dept} onChange={e => setDept(e.target.value)}><option value="">全部部门</option>{s && s.departments.map(g => <option key={g}>{g}</option>)}</Select>
+        <Select value={tplF} onChange={e => setTplF(e.target.value)}><option value="">全部权限配置</option>{templates.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}<option value="__none">未使用模板</option></Select>
+        {(q || proj || dept || tplF || quick || regionF) && <Btn small color="ghost" onClick={() => { setQ(""); setProj(""); setDept(""); setTplF(""); setQuick(""); setRegionF(""); }}>清除筛选</Btn>}
+        <div className="ml-auto flex items-center gap-2 relative">
+          <span className="text-xs text-slate-500">显示 {list.length} / {all.length} 台 · {data ? "更新于 " + new Date(data.generated_at * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : ""}</span>
+          <Btn small color="ghost" onClick={() => setColMenu(!colMenu)}>列设置</Btn>
+          {colMenu && <div className="absolute right-0 top-8 z-20 bg-slate-900 border border-slate-700 rounded-lg p-2 shadow-xl w-40" onMouseLeave={() => setColMenu(false)}>
+            {ALL_COLS.map(([k, l]) => <label key={k} className="flex items-center gap-2 px-1 py-0.5 text-sm cursor-pointer"><input type="checkbox" checked={show(k)} onChange={e => setCols(e.target.checked ? [...cols, k] : cols.filter(c => c !== k))} />{l}</label>)}
+          </div>}
+        </div>
+      </div>
+
+      {sel.length > 0 && <div className="sticky top-0 z-10 flex flex-wrap items-center gap-2 bg-sky-950/90 backdrop-blur border border-sky-800 rounded-xl px-3 py-2 mb-3">
+        <span className="text-sm font-medium mr-1">已选 {sel.length} 台</span>
+        {can("lead") && <>
+          <Btn small color="green" onClick={() => batchPower("start")}>开机</Btn>
+          <Btn small color="red" onClick={() => batchPower("stop")}>关机</Btn>
+          <Btn small color="amber" onClick={() => batchPower("reboot")}>重启</Btn>
+          <span className="w-px h-5 bg-sky-800 mx-1" />
+          <Btn small color="indigo" onClick={() => setDlg("template")}>应用权限模板</Btn>
+          <Btn small onClick={() => setDlg("tags")}>设置项目/使用人</Btn>
+          <Btn small onClick={batchInspect}>立即巡检</Btn>
+        </>}
+        {can("admin") && <Btn small onClick={() => setDlg("migrate")} title="整机迁移到有容量的可用区（需已关机）">迁移可用区</Btn>}
+        {can("admin") && <Btn small color="red" onClick={() => setDlg("terminate")} title="终止实例，不可恢复">删除服务器</Btn>}
+        <Btn small color="ghost" onClick={() => exportCsv(selInst)}>导出所选</Btn>
+        <button className="ml-auto text-xs text-slate-400 hover:text-white" onClick={() => setSel([])}>取消选择</button>
+      </div>}
+
+      <div className="bg-slate-900 border border-slate-700 rounded-xl overflow-x-auto scrollbar">
+        <table className="w-full text-sm">
+          <thead className="text-xs text-slate-400 border-b border-slate-700">
+            <tr>
+              <th className="pl-3 pr-1 py-2 w-8"><input type="checkbox" checked={allChecked} onChange={toggleAll} /></th>
+              {th("name", "名称")}{th("state", "状态")}
+              {show("region") && multiRegion() && th("region", "区域")}
+              {show("project") && th("project", "项目")}{show("assignee") && th("assignee", "使用人")}{show("type") && th("type", "机型")}
+              {show("uptime") && th("uptime", "运行时长")}{show("conn") && th("conn", "连接")}
+              {show("cpu") && <th className="px-2 py-2 text-left">CPU</th>}{show("mem") && <th className="px-2 py-2 text-left">内存</th>}
+              {show("gpu") && <th className="px-2 py-2 text-left">显存</th>}{show("disk") && <th className="px-2 py-2 text-left">磁盘</th>}
+              {show("perm") && <th className="px-2 py-2 text-left">权限配置</th>}{show("health") && th("health", "健康")}
+              {show("ip") && <th className="px-2 py-2 text-left">公网 IP</th>}
+              <th className="px-2 py-2 text-right pr-3">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {list.map(i => <ServerRow key={i.instance_id} i={i} show={show} checked={sel.includes(i.instance_id)}
+              onCheck={v => setSel(v ? [...sel, i.instance_id] : sel.filter(x => x !== i.instance_id))} onOpen={() => openServer(i.instance_id)} reload={reload} />)}
+            {!data && <tr><td colSpan="20" className="text-center text-slate-500 py-12">加载中…</td></tr>}
+            {data && list.length === 0 && <tr><td colSpan="20" className="text-center text-slate-500 py-12">{all.length ? "没有符合筛选条件的服务器" : `未发现纳管服务器。给 EC2 实例打上标签 dcv=true 后刷新，或在「快照与镜像」中创建。`}</td></tr>}
+          </tbody>
+        </table>
+      </div>
+
+      {dlg === "template" && <ApplyTemplateDialog servers={selInst} templates={templates} features={features} onClose={() => setDlg(null)} onDone={() => { setSel([]); setDlg(null); setTimeout(reload, 1500); }} />}
+      {dlg === "tags" && <TagsDialog servers={selInst} summary={s} onClose={() => setDlg(null)} onDone={() => { setDlg(null); reload(); }} />}
+      {dlg === "terminate" && <TerminateDialog servers={selInst} onClose={() => setDlg(null)} onDone={() => { setSel([]); setDlg(null); setTimeout(reload, 2000); }} />}
+      {dlg === "migrate" && <MigrateDialog servers={selInst} onClose={() => setDlg(null)} onDone={() => { setSel([]); setDlg(null); setTimeout(reload, 1500); }} />}
+    </div>
+  );
+}
+
+function ServerRow({ i, show, checked, onCheck, onOpen, reload }) {
+  const x = (i.inspection && !i.inspection.stale) ? i.inspection : null;
+  const memPct = x ? pct(x.mem_total_mb - x.mem_free_mb, x.mem_total_mb) : null;
+  const gpuPct = x ? pct(x.gpu_mem_used, x.gpu_mem_total) : null;
+  const diskPct = x ? pct(x.disk_total_gb - x.disk_free_gb, x.disk_total_gb) : null;
+  const tip = [...i.alerts.map(a => a.message), ...i.compliance_reasons].join("\n");
+  const power = async (e, action) => {
+    e.stopPropagation(); const zh = { start: "开机", stop: "关机" }[action];
+    if (action === "stop" && !await Confirm.ask({ title: "关机", message: `确认关闭 ${i.name}？` + ((x && x.connections) ? `\n\n当前有 ${x.connections} 个用户正在连接，关机会中断其工作。` : ""), danger: true, okText: "确认关机" })) return;
+    try { await post(`/api/instances/${i.instance_id}/power`, { action }); ok(`${i.name} ${zh}指令已提交`); setTimeout(reload, 1500); } catch (err) { fail(err.message); }
+  };
+  return (
+    <tr className={`border-b border-slate-800 hover:bg-slate-800/50 cursor-pointer ${checked ? "row-sel" : ""}`} onClick={onOpen}>
+      <td className="pl-3 pr-1 py-2" onClick={e => e.stopPropagation()}><input type="checkbox" checked={checked} onChange={e => onCheck(e.target.checked)} /></td>
+      <td className="px-2 py-2 max-w-[220px]"><div className="font-medium truncate">{i.name || "（未命名）"}</div><div className="text-[11px] text-slate-500 font-mono">{i.instance_id}</div></td>
+      <td className="px-2 py-2 whitespace-nowrap"><StateDot state={i.state} />{i.busy && <span className="ml-1.5 text-[10px] text-sky-300">任务中</span>}</td>
+      {show("region") && multiRegion() && <td className="px-2 py-2 whitespace-nowrap text-slate-300">{regionShort(i.region)}<div className="text-[11px] text-slate-500">{i.az}</div></td>}
+      {show("project") && <td className="px-2 py-2 whitespace-nowrap text-slate-300">{i.project || <span className="text-slate-600">—</span>}</td>}
+      {show("assignee") && <td className="px-2 py-2 whitespace-nowrap"><div>{i.assignee || <span className="text-slate-600">—</span>}</div>{i.department && <div className="text-[11px] text-slate-500">{i.department}</div>}</td>}
+      {show("type") && <td className="px-2 py-2 whitespace-nowrap text-slate-300">{i.instance_type}<div className="text-[11px] text-slate-500">{i.cpu}C / {gib(i.memory_mib)}{priceOf(i.region, i.instance_type) != null && ` · $${priceOf(i.region, i.instance_type).toFixed(3)}/时`}</div></td>}
+      {show("uptime") && <td className="px-2 py-2 whitespace-nowrap text-slate-300">{uptimeOf(i)}{i.idle && <div className="text-[11px] text-violet-300">闲置</div>}</td>}
+      {show("conn") && <td className="px-2 py-2 text-center">{x ? (x.connections > 0 ? <span className="text-sky-300 font-medium">{x.connections}</span> : <span className="text-slate-500">0</span>) : <span className="text-slate-600">—</span>}</td>}
+      {show("cpu") && <td className="px-2 py-2"><Bar value={x ? x.cpu : null} /></td>}
+      {show("mem") && <td className="px-2 py-2"><Bar value={memPct} /></td>}
+      {show("gpu") && <td className="px-2 py-2"><Bar value={gpuPct} /></td>}
+      {show("disk") && <td className="px-2 py-2"><Bar value={diskPct} warnAt={85} critAt={92} /></td>}
+      {show("perm") && <td className="px-2 py-2 whitespace-nowrap">
+        {i.template ? <span className="inline-flex items-center gap-1">{i.template.name}<LevelTag level={i.template.level} /></span> : i.perm_mode === "custom" ? <span className="text-slate-300">自定义</span> : <span className="text-slate-500">未配置</span>}
+        {i.compliance !== "unknown" && <div className="mt-0.5"><Pill map={COMP} k={i.compliance} title={i.compliance_reasons.join("\n")} /></div>}
+      </td>}
+      {show("health") && <td className="px-2 py-2 whitespace-nowrap" title={tip}><Pill map={HEALTH} k={i.health} />{i.alerts.length > 0 && <span className="text-[11px] text-slate-500 ml-1">{i.alerts.length}</span>}</td>}
+      {show("ip") && <td className="px-2 py-2 font-mono text-xs text-slate-400">{i.public_ip || "—"}</td>}
+      <td className="px-2 py-2 pr-3 text-right whitespace-nowrap" onClick={e => e.stopPropagation()}>
+        {i.dcv_url && i.state === "running" && <a href={i.dcv_url} target="_blank" className="text-xs text-sky-400 hover:underline mr-2">连接</a>}
+        {can("lead") && (i.state === "stopped" ? <Btn small color="green" onClick={e => power(e, "start")} disabled={i.busy}>开机</Btn>
+          : i.state === "running" ? <Btn small color="ghost" onClick={e => power(e, "stop")} disabled={i.busy}>关机</Btn> : null)}
+      </td>
+    </tr>
+  );
+}
+
+function exportCsv(rows) {
+  const head = ["名称", "实例ID", "状态", "区域", "可用区", "项目", "使用人", "部门", "机型", "vCPU", "内存GiB", "显存GiB", "公网IP", "私网IP", "权限模板", "合规", "健康", "告警", "当前连接", "运行时长", "备注"];
+  const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const lines = rows.map(i => [i.name, i.instance_id, (STATE[i.state] || [i.state])[0], i.region, i.az, i.project, i.assignee, i.department, i.instance_type, i.cpu,
+    i.memory_mib ? (i.memory_mib / 1024).toFixed(0) : "", i.gpu_memory_mib ? (i.gpu_memory_mib / 1024).toFixed(1) : "", i.public_ip, i.private_ip,
+    i.template ? i.template.name : (i.perm_mode === "custom" ? "自定义" : "未配置"), COMP[i.compliance][0], HEALTH[i.health][0],
+    [...i.alerts.map(a => a.message), ...i.compliance_reasons].join("；"), (i.inspection || {}).connections ?? "", uptimeOf(i), i.note].map(esc).join(","));
+  const blob = new Blob(["\ufeff" + [head.map(esc).join(","), ...lines].join("\r\n")], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `DCV服务器清单_${new Date().toISOString().slice(0, 10)}.csv`; a.click();
+}
+
+function ApplyTemplateDialog({ servers, templates, features, onClose, onDone }) {
+  const [tid, setTid] = useState(templates[0] ? templates[0].id : ""); const [busy, setBusy] = useState(false);
+  const t = templates.find(x => x.id === Number(tid));
+  const stopped = servers.filter(s => s.state !== "running"); const offline = servers.filter(s => s.state === "running" && s.ssm !== "Online");
+  const connected = servers.filter(s => (s.inspection || {}).connections > 0);
+  const go = async () => {
+    setBusy(true);
+    try { const r = await post("/api/jobs/apply-template", { instance_ids: servers.map(s => s.instance_id), template_id: Number(tid) }); ok(`已创建任务 #${r.job_id}：应用「${t.name}」到 ${servers.length} 台`); onDone(); }
+    catch (e) { fail(e.message); setBusy(false); }
+  };
+  return (
+    <Modal title={`应用权限模板到 ${servers.length} 台服务器`} onClose={onClose} width="max-w-3xl" footer={<><Btn onClick={onClose}>取消</Btn><Btn color="indigo" onClick={go} disabled={!t || busy}>{busy ? "提交中…" : "确认应用"}</Btn></>}>
+      <div className="grid grid-cols-2 md:grid-cols-3 gap-2 mb-4">{templates.map(x =>
+        <button key={x.id} onClick={() => setTid(x.id)} className={`text-left rounded-lg border p-2.5 ${Number(tid) === x.id ? "border-indigo-500 bg-indigo-500/10" : "border-slate-700 hover:border-slate-500"}`}>
+          <div className="flex items-center gap-1.5 text-sm font-medium">{x.name}<LevelTag level={x.level} /></div>
+          <div className="text-[11px] text-slate-500 mt-1 line-clamp-2">{x.description}</div>
+        </button>)}</div>
+      {t && <><div className="text-xs text-slate-400 mb-2">「{t.name}」包含的规则（v{t.version}）</div><PermEditor features={features} spec={t.spec} readOnly /></>}
+      <div className="mt-4 space-y-1 text-xs">
+        {stopped.length > 0 && <div className="text-amber-300">· {stopped.length} 台未运行，将跳过（开机后可重新应用）：{stopped.map(s => s.name).join("、")}</div>}
+        {offline.length > 0 && <div className="text-amber-300">· {offline.length} 台 SSM 离线，将无法下发：{offline.map(s => s.name).join("、")}</div>}
+        {connected.length > 0 && <div className="text-rose-300">· {connected.length} 台有用户正在连接，应用时会重建会话，用户需重新连接：{connected.map(s => s.name).join("、")}</div>}
+        <div className="text-slate-500">· 平台会在每台主机上核对权限文件与会话属主，核对通过才算成功，结果可在「任务中心」查看。</div>
+      </div>
+    </Modal>
+  );
+}
+
+function TagsDialog({ servers, summary, onClose, onDone }) {
+  const one = servers.length === 1 ? servers[0] : null;
+  const [f, setF] = useState({ project: one ? one.project : "", assignee: one ? one.assignee : "", department: one ? one.department : "", note: one ? one.note : "" });
+  const [touched, setTouched] = useState({}); const [busy, setBusy] = useState(false);
+  const set = (k, v) => { setF({ ...f, [k]: v }); setTouched({ ...touched, [k]: true }); };
+  const go = async () => {
+    const body = { instance_ids: servers.map(s => s.instance_id) }; Object.keys(touched).forEach(k => body[k] = f[k]);
+    if (Object.keys(touched).length === 0) { onClose(); return; }
+    setBusy(true); try { await post("/api/instances/tags", body); ok(`已更新 ${servers.length} 台服务器`); onDone(); } catch (e) { fail(e.message); setBusy(false); }
+  };
+  return (
+    <Modal title={`设置项目与使用人（${servers.length} 台）`} onClose={onClose} footer={<><Btn onClick={onClose}>取消</Btn><Btn color="blue" onClick={go} disabled={busy}>保存</Btn></>}>
+      {!one && <div className="text-xs text-slate-400 mb-3">只修改你编辑过的字段，其余字段保持各服务器原值。清空并保存可删除该字段。</div>}
+      <datalist id="dl-groups">{summary && summary.projects.map(g => <option key={g} value={g} />)}</datalist>
+      <datalist id="dl-depts">{summary && summary.departments.map(g => <option key={g} value={g} />)}</datalist>
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="项目" hint={can("admin") ? "项目负责人只能管理自己负责项目下的服务器" : "只能选择你负责的项目"}>{can("admin")
+          ? <Input list="dl-groups" value={f.project} onChange={e => set("project", e.target.value)} placeholder="如：设计中心" className="w-full" />
+          : <Select value={f.project} onChange={e => set("project", e.target.value)} className="w-full">{((summary && summary.my_projects) || []).map(p => <option key={p}>{p}</option>)}</Select>}</Field>
+        <Field label="部门"><Input list="dl-depts" value={f.department} onChange={e => set("department", e.target.value)} className="w-full" /></Field>
+        <Field label="使用人"><Input value={f.assignee} onChange={e => set("assignee", e.target.value)} placeholder={one ? "" : "批量设置时通常留空"} className="w-full" /></Field>
+        <Field label="备注"><Input value={f.note} onChange={e => set("note", e.target.value)} className="w-full" /></Field>
+      </div>
+      <div className="text-[11px] text-slate-500 mt-3">这些信息保存为 EC2 标签（dcv:project 等），也可用于 AWS 成本分摊报表。</div>
+    </Modal>
+  );
+}
+// ============================================================
+// 服务器详情侧栏
+// ============================================================
+function ServerDrawer({ inst, features, templates, reload, onClose, summary }) {
+  const [tab, setTab] = useState("overview");
+  if (!inst) return null;
+  const tabs = [["overview", "概览"], ["perm", "DCV 权限"], ["history", "运行历史"], ["ops", "运维操作"]];
+  return (
+    <Drawer title={<span className="flex items-center gap-2">{inst.name || inst.instance_id}<StateDot state={inst.state} /></span>}
+      sub={`${inst.instance_id} · ${inst.instance_type} · ${inst.az}`} onClose={onClose}>
+      <div className="flex gap-1 px-5 border-b border-slate-700 sticky top-0 bg-slate-900 z-10">
+        {tabs.map(([k, z]) => <button key={k} onClick={() => setTab(k)} className={`px-3 py-2.5 text-sm -mb-px border-b-2 ${tab === k ? "border-sky-500 text-white" : "border-transparent text-slate-400 hover:text-slate-200"}`}>{z}</button>)}
+      </div>
+      <div className="p-5">
+        {tab === "overview" && <Overview inst={inst} reload={reload} summary={summary} />}
+        {tab === "perm" && <PermTab key={inst.instance_id} inst={inst} features={features} templates={templates} reload={reload} />}
+        {tab === "history" && <HistoryTab key={inst.instance_id} inst={inst} />}
+        {tab === "ops" && <OpsTab inst={inst} reload={reload} />}
+      </div>
+    </Drawer>
+  );
+}
+
+function KV({ k, v, mono }) { return <div className="flex justify-between gap-3 py-1 border-b border-slate-800/80 text-sm"><span className="text-slate-400 shrink-0">{k}</span><span className={`text-right truncate ${mono ? "font-mono text-xs" : ""}`}>{v ?? "—"}</span></div>; }
+
+function Overview({ inst, reload, summary }) {
+  const x = inst.inspection; const live = x && !x.stale && !x.error;
+  const [tags, setTags] = useState(false);
+  const inspectNow = async () => { try { const r = await post("/api/jobs/inspect", { instance_ids: [inst.instance_id] }); ok(`巡检任务 #${r.job_id} 已开始，约 10 秒后刷新`); setTimeout(reload, 9000); } catch (e) { fail(e.message); } };
+  return (
+    <div className="space-y-5">
+      {(inst.alerts.length > 0 || inst.compliance_reasons.length > 0) && <div className="space-y-1.5">
+        {inst.alerts.map((a, n) => <div key={n} className={`text-sm rounded-lg px-3 py-2 border ${a.level === "critical" ? "bg-rose-500/10 border-rose-500/40 text-rose-200" : "bg-amber-500/10 border-amber-500/30 text-amber-200"}`}>{a.message}</div>)}
+        {inst.compliance_reasons.map((r, n) => <div key={"c" + n} className="text-sm rounded-lg px-3 py-2 border bg-amber-500/5 border-amber-500/20 text-amber-200">权限：{r}（在「DCV 权限」中重新下发即可修复）</div>)}
+      </div>}
+      <div className="grid grid-cols-2 gap-5">
+        <div>
+          <div className="flex items-center justify-between mb-1"><div className="text-xs font-medium text-slate-400">管理信息</div>{can("lead") && <button className="text-xs text-sky-400 hover:underline" onClick={() => setTags(true)}>编辑</button>}</div>
+          <KV k="项目" v={inst.project || "—"} /><KV k="使用人" v={inst.assignee || "—"} /><KV k="自助登录账号" v={inst.portal_user || "—"} /><KV k="部门" v={inst.department || "—"} /><KV k="备注" v={inst.note || "—"} />
+          <KV k="权限配置" v={inst.template ? `${inst.template.name}（v${inst.template.version}）` : inst.perm_mode === "custom" ? "自定义" : "未配置"} />
+          <KV k="合规" v={<Pill map={COMP} k={inst.compliance} />} /><KV k="健康" v={<Pill map={HEALTH} k={inst.health} />} />
+        </div>
+        <div>
+          <div className="text-xs font-medium text-slate-400 mb-1">规格与网络</div>
+          <KV k="机型" v={inst.instance_type} />
+          <KV k="单价" v={<PriceTag region={inst.region} type={inst.instance_type} />} />
+          <KV k="区域 / 可用区" v={`${regionShort(inst.region)} / ${inst.az}`} /><KV k="CPU / 内存" v={`${inst.cpu} vCPU / ${gib(inst.memory_mib)}`} /><KV k="GPU / 显存" v={`${inst.gpu || "—"} / ${gib(inst.gpu_memory_mib)}`} />
+          <KV k="公网 IP" v={inst.public_ip} mono /><KV k="私网 IP" v={inst.private_ip} mono /><KV k="运行时长" v={uptimeOf(inst)} />
+          <KV k="SSM 代理" v={inst.state === "running" ? (inst.ssm === "Online" ? "在线" : (inst.ssm || "离线")) : "—"} />
+        </div>
+      </div>
+      <div>
+        <div className="flex items-center justify-between mb-2"><div className="text-xs font-medium text-slate-400">主机实时状态 {x && <span className="text-slate-500 font-normal">· 巡检于 {fmtRel(x.checked_at)}{x.stale ? "（已过期）" : ""}</span>}</div>
+          {can("lead") && inst.state === "running" && <Btn small color="ghost" onClick={inspectNow}>立即巡检</Btn>}</div>
+        {!live ? <div className="text-sm text-slate-500 bg-slate-800/40 rounded-lg p-4 text-center">{inst.state !== "running" ? "服务器未运行" : x && x.error ? "巡检失败：" + x.error : "暂无巡检数据，平台每 10 分钟自动巡检一次"}</div> :
+          <div className="grid grid-cols-2 gap-x-5">
+            <div><KV k="CPU 使用率" v={<Bar value={x.cpu} />} /><KV k="内存" v={<span>{((x.mem_total_mb - x.mem_free_mb) / 1024).toFixed(1)} / {(x.mem_total_mb / 1024).toFixed(1)} GiB</span>} />
+              <KV k="GPU 使用率" v={x.gpu_util != null ? x.gpu_util + "%" : "—"} /><KV k="显存" v={x.gpu_mem_total ? `${x.gpu_mem_used} / ${x.gpu_mem_total} MiB` : "—"} />
+              <KV k="系统盘" v={`剩余 ${x.disk_free_gb} / ${x.disk_total_gb} GB`} /></div>
+            <div><KV k="DCV 服务" v={x.dcv_service === "Running" ? "运行中" : x.dcv_service} /><KV k="DCV 版本" v={x.dcv_version} /><KV k="会话属主" v={x.session_owner} />
+              <KV k="当前连接" v={x.connections} /><KV k="最后断开" v={x.last_disconnect ? fmtT(x.last_disconnect) : "—"} /><KV k="授权" v={x.license === "licensed" ? "正常" : x.license} /></div>
+          </div>}
+      </div>
+      {inst.dcv_url && inst.state === "running" && <div className="bg-slate-800/40 border border-slate-700 rounded-lg p-3 text-sm flex items-center justify-between">
+        <span>DCV 连接地址 <span className="font-mono text-xs text-slate-300 ml-2">{inst.dcv_url.replace("https://", "").replace(/\/$/, "")}</span></span>
+        <div className="flex gap-2"><Btn small color="ghost" onClick={() => { navigator.clipboard.writeText(inst.dcv_url.replace("https://", "").replace(/\/$/, "")); ok("已复制"); }}>复制</Btn><a href={inst.dcv_url} target="_blank"><Btn small color="blue">浏览器打开</Btn></a></div>
+      </div>}
+      {tags && <TagsDialog servers={[inst]} summary={summary} onClose={() => setTags(false)} onDone={() => { setTags(false); reload(); }} />}
+    </div>
+  );
+}
+
+function PermTab({ inst, features, templates, reload }) {
+  const iid = inst.instance_id;
+  const [spec, setSpec] = useState(null); const [saved, setSaved] = useState(null); const [owner, setOwner] = useState(""); const [busy, setBusy] = useState(false); const [result, setResult] = useState(null);
+  // 只在切换服务器时加载一次，列表定时刷新不会覆盖正在编辑的内容
+  useEffect(() => { api(`/api/instances/${iid}/dcv/permissions`).then(d => { setSpec(d.spec); setSaved(d.spec); setOwner(d.owner || ""); }).catch(e => fail(e.message)); }, [iid]);
+  if (!spec) return <div className="text-slate-500 text-center py-10">加载中…</div>;
+  const dirty = Object.keys(spec).some(k => spec[k] !== saved[k]);
+  const matchTpl = templates.find(t => features.groups.every(g => g.features.every(f => (t.spec[f.key] || "allow") === (spec[f.key] || "allow"))));
+  const disabled = !can("lead") || inst.state !== "running" || inst.busy;
+  const labelOf = (k) => { for (const g of features.groups) for (const f of g.features) if (f.key === k) return f.label; return k; };
+  const save = async () => {
+    setBusy(true); setResult(null);
+    try {
+      if (matchTpl) { const r = await post("/api/jobs/apply-template", { instance_ids: [iid], template_id: matchTpl.id, owner: owner || null }); ok(`与模板「${matchTpl.name}」一致，已按模板应用（任务 #${r.job_id}）`); setSaved(spec); setTimeout(reload, 20000); }
+      else { const d = await post(`/api/instances/${iid}/dcv/permissions`, { spec, owner: owner || null }); setSaved(spec); setResult(d); d.verified ? ok("已在主机上生效并核对通过") : fail("已下发，但主机核对未通过"); reload(); }
+    } catch (e) { fail(e.message); } finally { setBusy(false); }
+  };
+  return (
+    <div>
+      <div className="flex flex-wrap items-center gap-2 mb-4">
+        <span className="text-sm text-slate-400">从模板载入：</span>
+        {templates.map(t => <button key={t.id} onClick={() => setSpec({ ...t.spec })} className={`text-xs px-2 py-1 rounded border ${matchTpl && matchTpl.id === t.id ? "border-indigo-500 bg-indigo-500/15" : "border-slate-700 hover:border-slate-500"}`}>{t.name}</button>)}
+      </div>
+      <PermEditor features={features} spec={spec} onChange={setSpec} readOnly={!can("lead")} />
+      <div className="flex items-center gap-3 mt-4">
+        <Field label="会话属主（Windows 用户）"><Input value={owner} onChange={e => setOwner(e.target.value)} placeholder="dcvuser" className="w-40" disabled={!can("lead")} /></Field>
+        <div className="flex-1 text-xs text-slate-400 pt-4">{matchTpl ? <>当前配置与模板「<span className="text-indigo-300">{matchTpl.name}</span>」一致，保存后该服务器将绑定此模板。</> : "当前为自定义配置，不绑定任何模板。"}</div>
+      </div>
+      <div className="flex items-center gap-3 mt-4 pt-4 border-t border-slate-800">
+        <Btn color="indigo" onClick={save} disabled={disabled || busy}>{busy ? "下发中…（约 15 秒）" : "保存并下发到主机"}</Btn>
+        {dirty && !busy && <span className="text-xs text-amber-300">有未下发的修改</span>}
+        {inst.state !== "running" && <span className="text-xs text-slate-500">服务器未运行，无法下发</span>}
+        {inst.busy && <span className="text-xs text-slate-500">有任务正在执行</span>}
+      </div>
+      {result && <div className={`mt-3 text-sm rounded-lg px-3 py-2 border ${result.verified ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-200" : "bg-rose-500/10 border-rose-500/40 text-rose-200"}`}>
+        {result.verified ? `已在主机上生效（已核对权限文件与会话，属主 ${result.owner}）。受限功能：${result.restricted.length ? result.restricted.map(labelOf).join("、") : "无"}。已连接的用户需断开重连后生效。`
+          : `主机核对未通过：${!result.file_ok ? "权限文件内容不一致；" : ""}${!result.session_ok ? "会话未按属主重建；" : ""}请重试或在「运维操作」中查看会话状态。`}
+      </div>}
+    </div>
+  );
+}
+
+const TL_STYLE = { state: "bg-sky-500/15 text-sky-300", op: "bg-violet-500/15 text-violet-300", platform: "bg-emerald-500/15 text-emerald-300" };
+const TL_ZH = { state: "状态", op: "操作", platform: "平台" };
+function HistoryTab({ inst }) {
+  const [days, setDays] = useState(30); const [data, setData] = useState(null); const [err, setErr] = useState("");
+  useEffect(() => { setData(null); setErr(""); api(`/api/instances/${inst.instance_id}/history?days=${days}`).then(setData).catch(e => setErr(e.message)); }, [inst.instance_id, days]);
+  return (
+    <div>
+      <div className="flex gap-2 mb-4">{[7, 30, 90].map(d => <button key={d} onClick={() => setDays(d)} className={`text-xs px-3 py-1 rounded-lg ${days === d ? "bg-sky-600" : "bg-slate-800 hover:bg-slate-700"}`}>近 {d} 天</button>)}</div>
+      {err && <div className="text-rose-400 text-sm">{err}</div>}
+      {!data && !err ? <div className="text-slate-500 text-center py-10">查询中…（CloudTrail 约需数秒）</div> : data && <>
+        <div className="grid grid-cols-3 gap-3 mb-4">
+          <div className="bg-slate-800/50 rounded-xl p-3"><div className="text-xs text-slate-400">累计运行</div><div className="text-lg font-semibold text-sky-300 mt-1">{fmtDur(data.total_seconds)}</div></div>
+          <div className="bg-slate-800/50 rounded-xl p-3"><div className="text-xs text-slate-400">开机次数</div><div className="text-lg font-semibold mt-1">{data.session_count}</div></div>
+          <div className="bg-slate-800/50 rounded-xl p-3"><div className="text-xs text-slate-400">日均运行</div><div className="text-lg font-semibold mt-1">{fmtDur(data.total_seconds / data.days)}</div></div>
+        </div>
+        <div className="text-xs font-medium text-slate-400 mb-2">运行时段</div>
+        <table className="w-full text-sm mb-5"><tbody>{data.sessions.map((s, n) => <tr key={n} className="border-b border-slate-800">
+          <td className="py-1.5">{fmtT(s.start)}</td><td>{s.ongoing ? <span className="text-emerald-300">运行中</span> : fmtT(s.end)}</td><td className="text-right font-mono text-xs">{fmtDur(s.seconds)}</td></tr>)}
+          {data.sessions.length === 0 && <tr><td className="text-slate-500 py-3 text-center">该时间范围内无运行记录</td></tr>}</tbody></table>
+        <div className="text-xs font-medium text-slate-400 mb-2">事件明细</div>
+        <div className="space-y-1">{data.timeline.map((e, n) => <div key={n} className="flex items-center gap-3 text-sm py-1 border-b border-slate-800/70">
+          <span className="text-xs text-slate-500 w-36 shrink-0">{fmtT(e.time)}</span><span className={`text-[11px] px-1.5 py-0.5 rounded shrink-0 ${TL_STYLE[e.type]}`}>{TL_ZH[e.type]}</span>
+          <span className="shrink-0">{e.title}</span><span className="text-xs text-slate-500 truncate">{e.source}{e.detail ? " · " + e.detail : ""}{e.error ? " · 失败：" + e.error : ""}</span></div>)}</div>
+      </>}
+    </div>
+  );
+}
+
+function genPassword(len = 16) {
+  const sets = ["ABCDEFGHJKLMNPQRSTUVWXYZ", "abcdefghijkmnopqrstwxyz", "23456789", "#@%!&*+=?"]; const all = sets.join("");
+  const r = new Uint32Array(len * 2); crypto.getRandomValues(r); const c = sets.map((s, i) => s[r[i] % s.length]);
+  for (let i = 4; c.length < len; i++) c.push(all[r[i] % all.length]);
+  for (let i = c.length - 1; i > 0; i--) { const j = r[len + i] % (i + 1); [c[i], c[j]] = [c[j], c[i]]; }
+  const p = c.join(""); return /dcv|user|remote|access/i.test(p) ? genPassword(len) : p;
+}
+
+function OpsTab({ inst, reload }) {
+  const [dlg, setDlg] = useState(null); const [status, setStatus] = useState(null);
+  const running = inst.state === "running"; const op = can("lead");
+  const power = async (action) => {
+    const zh = { start: "开机", stop: "关机", reboot: "重启" }[action]; const conn = (inst.inspection || {}).connections;
+    if (action !== "start" && !await Confirm.ask({ title: zh, message: `确认${zh} ${inst.name}？` + (conn ? `\n\n当前有 ${conn} 个用户正在连接，${zh}会中断其工作。` : ""), danger: true, okText: `确认${zh}` })) return;
+    try { await post(`/api/instances/${inst.instance_id}/power`, { action }); ok(`${zh}指令已提交`); setTimeout(reload, 1500); } catch (e) { fail(e.message); }
+  };
+  const rename = async () => { const n = prompt("新的服务器名称", inst.name); if (!n || n === inst.name) return; try { await post(`/api/instances/${inst.instance_id}/rename`, { name: n }); ok("已重命名"); reload(); } catch (e) { fail(e.message); } };
+  const loadStatus = async () => { setStatus({ loading: true }); try { setStatus(await api(`/api/instances/${inst.instance_id}/dcv/status`)); } catch (e) { setStatus({ error: e.message }); } };
+  const Item = ({ title, desc, children }) => <div className="flex items-center justify-between gap-4 py-3 border-b border-slate-800"><div><div className="text-sm font-medium">{title}</div><div className="text-xs text-slate-500 mt-0.5">{desc}</div></div><div className="flex gap-2 shrink-0">{children}</div></div>;
+  return (
+    <div>
+      <Item title="电源" desc="开机、关机、重启。关机/重启会中断正在连接的用户。">
+        <Btn small color="green" disabled={!op || inst.state !== "stopped" || inst.busy} onClick={() => power("start")}>开机</Btn>
+        <Btn small color="red" disabled={!op || !running || inst.busy} onClick={() => power("stop")}>关机</Btn>
+        <Btn small color="amber" disabled={!op || !running || inst.busy} onClick={() => power("reboot")}>重启</Btn>
+      </Item>
+      <Item title="机型" desc={`当前 ${inst.instance_type}${inst.original_type ? `（原为 ${inst.original_type}）` : ""}。只支持 ${((CFG && CFG.allowed_types) || []).join(" / ")}；关机状态下可手动更改，实例 ID、磁盘、配置不变。平台不会自动更改机型。`}>
+        {inst.original_type && inst.state === "stopped" && <Btn small color="ghost" disabled={!op} onClick={() => setDlg({ type: inst.original_type })}>改回 {inst.original_type}</Btn>}
+        <Btn small disabled={!op || inst.state !== "stopped" || inst.busy} onClick={() => setDlg("type")}>更改机型</Btn>
+      </Item>
+      <Item title="迁移可用区" desc={`当前在 ${inst.az}。该可用区长期缺货时，整机（含磁盘、配置、用户文件）迁移到其他可用区，约 10–30 分钟；实例 ID 和 IP 会变化。需先关机，仅管理员可操作。`}>
+        <Btn small disabled={!can("admin") || inst.state !== "stopped" || inst.busy} onClick={() => setDlg("migrate")}>迁移</Btn>
+      </Item>
+      <Item title="删除服务器" desc="终止实例，系统盘随之删除，不可恢复。可选先制作备份快照；平台中的模板绑定等记录会同步清理。仅管理员可操作。">
+        <Btn small color="red" disabled={!can("admin") || inst.busy} onClick={() => setDlg("terminate")}>删除</Btn>
+      </Item>
+      <Item title="重置 DCV 登录密码" desc="修改主机上 Windows 用户（默认会话属主）的密码，密码经加密参数中转，不出现在命令记录中。"><Btn small disabled={!op || !running} onClick={() => setDlg("pw")}>重置密码</Btn></Item>
+      <Item title="创建快照" desc="把当前系统盘做成镜像，可用于批量创建相同配置的服务器。运行中创建不重启，但建议关机后创建以保证一致性。"><Btn small disabled={!op} onClick={() => setDlg("snap")}>创建快照</Btn></Item>
+      <Item title="重命名" desc="修改 EC2 实例的 Name 标签。"><Btn small disabled={!op} onClick={rename}>重命名</Btn></Item>
+      <Item title="DCV 会话状态" desc="实时读取主机上 DCV 服务与会话列表，用于排查连接问题。"><Btn small disabled={!running} onClick={loadStatus}>查看</Btn></Item>
+      {status && <pre className="mt-3 bg-slate-950 border border-slate-700 rounded-lg p-3 text-xs whitespace-pre-wrap text-slate-300">{status.loading ? "读取中…" : status.error ? "错误：" + status.error : status.online === false ? status.message : `服务：${status.service}\n${status.sessions}`}</pre>}
+      {dlg === "pw" && <DcvPasswordDialog inst={inst} onClose={() => setDlg(null)} />}
+      {(dlg === "type" || (dlg && dlg.type)) && <ChangeTypeDialog inst={inst} preset={dlg.type} onClose={() => setDlg(null)} onDone={() => { setDlg(null); reload(); }} />}
+      {dlg === "snap" && <SnapshotDialog inst={inst} onClose={() => setDlg(null)} />}
+      {dlg === "terminate" && <TerminateDialog servers={[inst]} onClose={() => setDlg(null)} onDone={() => { setDlg(null); setTimeout(reload, 2000); }} />}
+      {dlg === "migrate" && <MigrateDialog servers={[inst]} onClose={() => setDlg(null)} onDone={() => { setDlg(null); setTimeout(reload, 1500); }} />}
+    </div>
+  );
+}
+
+function DcvPasswordDialog({ inst, onClose }) {
+  const [user, setUser] = useState(""); const [pw, setPw] = useState(""); const [pw2, setPw2] = useState(""); const [show, setShow] = useState(false); const [busy, setBusy] = useState(false); const [done, setDone] = useState(null);
+  const gen = () => { const p = genPassword(); setPw(p); setPw2(p); setShow(true); };
+  const go = async () => { if (pw !== pw2) { fail("两次输入的密码不一致"); return; } setBusy(true); try { const d = await post(`/api/instances/${inst.instance_id}/dcv/password`, { password: pw, username: user || null }); setDone({ u: d.username, p: pw }); } catch (e) { fail(e.message); } finally { setBusy(false); } };
+  return (
+    <Modal title={`重置 DCV 登录密码 · ${inst.name}`} onClose={onClose} footer={done ? <Btn color="blue" onClick={onClose}>完成</Btn> : <><Btn onClick={onClose}>取消</Btn><Btn color="amber" onClick={go} disabled={busy || !pw}>{busy ? "重置中…（约 15 秒）" : "确认重置"}</Btn></>}>
+      {done ? <div className="space-y-3"><div className="text-emerald-300 text-sm">已重置并在主机上验证通过。</div>
+        <div className="bg-slate-950 border border-slate-700 rounded-lg p-3 font-mono text-sm">用户名：{done.u}<br />新密码：{done.p}</div>
+        <div className="text-xs text-amber-300">请立即记录并安全地交给使用者，关闭后不再显示。</div><Btn small onClick={() => { navigator.clipboard.writeText(done.p); ok("已复制"); }}>复制密码</Btn></div> :
+        <div className="space-y-3">
+          <Field label="Windows 用户名" hint="留空则使用当前会话属主"><Input value={user} onChange={e => setUser(e.target.value)} placeholder="dcvuser" className="w-full" /></Field>
+          <Field label="新密码"><div className="flex gap-2"><Input type={show ? "text" : "password"} value={pw} onChange={e => setPw(e.target.value)} className="flex-1 font-mono" /><Btn small onClick={() => setShow(!show)}>{show ? "隐藏" : "显示"}</Btn><Btn small color="indigo" onClick={gen}>随机生成</Btn></div></Field>
+          <Field label="确认新密码" hint="至少 12 位，含大写、小写、数字、符号中至少三类；不能包含 dcv、user、remote、access 等字样"><Input type={show ? "text" : "password"} value={pw2} onChange={e => setPw2(e.target.value)} className="w-full font-mono" /></Field>
+        </div>}
+    </Modal>
+  );
+}
+
+function SnapshotDialog({ inst, onClose }) {
+  const [name, setName] = useState(`${inst.name || "dcv"}-${new Date().toISOString().slice(0, 10)}`); const [desc, setDesc] = useState(""); const [busy, setBusy] = useState(false);
+  const go = async () => { setBusy(true); try { const d = await post(`/api/instances/${inst.instance_id}/snapshot`, { name, description: desc, no_reboot: true }); ok(`快照 ${d.image_id} 创建中，约需 10 分钟，可在「快照与镜像」查看`); onClose(); } catch (e) { fail(e.message); setBusy(false); } };
+  return (
+    <Modal title={`创建快照 · ${inst.name}`} onClose={onClose} footer={<><Btn onClick={onClose}>取消</Btn><Btn color="blue" onClick={go} disabled={busy || !name}>创建</Btn></>}>
+      <div className="space-y-3"><Field label="快照名称"><Input value={name} onChange={e => setName(e.target.value)} className="w-full" /></Field>
+        <Field label="说明（可选）"><Input value={desc} onChange={e => setDesc(e.target.value)} placeholder="如：已安装 Maya 2026 与公司字体" className="w-full" /></Field>
+        {inst.state === "running" && <div className="text-xs text-amber-300">服务器正在运行，快照不会重启主机，但正在写入的数据可能不完整。制作标准镜像建议先关机。</div>}</div>
+    </Modal>
+  );
+}
+// ============================================================
+// 权限模板
+// ============================================================
+function TemplatesPage({ templates, features, servers, reloadTpl, reload }) {
+  const [view, setView] = useState("cards"); const [edit, setEdit] = useState(null); const [apply, setApply] = useState(null);
+  const labelOf = (k) => { for (const g of features.groups) for (const f of g.features) if (f.key === k) return f.label; return k; };
+  const descOf = (k) => { for (const g of features.groups) for (const f of g.features) if (f.key === k) return f.desc || ""; return ""; };
+  const bound = (t) => servers.filter(s => s.template && s.template.id === t.id);
+  const remove = async (t) => {
+    if (!await Confirm.ask({ title: "删除模板", message: `删除模板「${t.name}」？` + (t.instance_count ? `\n\n${t.instance_count} 台服务器正在使用，删除后这些服务器的权限保持不变，但转为「自定义」。` : ""), danger: true, okText: "删除" })) return;
+    try { await del(`/api/templates/${t.id}`); ok("已删除"); reloadTpl(); reload(); } catch (e) { fail(e.message); }
+  };
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-4">
+        <div className="flex gap-1 bg-slate-900 border border-slate-700 rounded-lg p-0.5">{[["cards", "模板列表"], ["matrix", "规则对比"]].map(([k, z]) => <button key={k} onClick={() => setView(k)} className={`px-3 py-1 text-sm rounded-md ${view === k ? "bg-slate-700" : "text-slate-400"}`}>{z}</button>)}</div>
+        {can("admin") && <Btn color="blue" onClick={() => setEdit({ spec: { ...templates[0].spec }, name: "", description: "", level: "中" })}>新建模板</Btn>}
+      </div>
+      {view === "cards" ? <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{templates.map(t => {
+        const r = Object.keys(t.spec).filter(k => t.spec[k] !== "allow"); const b = bound(t); const od = b.filter(s => s.template.outdated);
+        return <div key={t.id} className="bg-slate-900 border border-slate-700 rounded-xl p-4 flex flex-col">
+          <div className="flex items-center gap-2"><span className="font-semibold">{t.name}</span><LevelTag level={t.level} />{t.builtin && <span className="text-[10px] text-slate-500 border border-slate-700 rounded px-1">内置</span>}<span className="ml-auto text-[11px] text-slate-500">v{t.version}</span></div>
+          <div className="text-xs text-slate-400 mt-1.5 min-h-[32px]">{t.description}</div>
+          <div className="mt-3 text-xs"><span className="text-slate-500">受限 {r.length} 项：</span>{r.length ? r.map(k => <span key={k} title={descOf(k)} className={`inline-block mr-1.5 cursor-help ${RULE[t.spec[k]][1]}`}>{labelOf(k)}</span>) : <span className="text-emerald-300">无</span>}</div>
+          <div className="mt-3 text-xs text-slate-400">使用中 <span className="text-slate-200">{b.length}</span> 台{od.length > 0 && <span className="text-amber-300">，{od.length} 台待重新应用</span>}</div>
+          <div className="text-[11px] text-slate-600 mt-0.5">最后修改：{t.updated_by} · {fmtT(t.updated_at)}</div>
+          <div className="flex gap-1.5 mt-3 pt-3 border-t border-slate-800">
+            {can("lead") && <Btn small color="indigo" onClick={() => setApply(t)}>应用到服务器</Btn>}
+            {can("admin") && <Btn small color="ghost" onClick={() => setEdit(t)}>编辑</Btn>}
+            {can("admin") && <Btn small color="ghost" onClick={() => setEdit({ ...t, id: null, name: t.name + " 副本", builtin: false })}>复制</Btn>}
+            {can("admin") && !t.builtin && <Btn small color="ghost" onClick={() => remove(t)}>删除</Btn>}
+          </div>
+        </div>; })}</div> :
+        <div className="bg-slate-900 border border-slate-700 rounded-xl overflow-x-auto scrollbar"><table className="w-full text-sm">
+          <thead className="text-xs text-slate-400 border-b border-slate-700"><tr><th className="text-left px-3 py-2 sticky left-0 bg-slate-900">功能</th>{templates.map(t => <th key={t.id} className="px-3 py-2 text-center whitespace-nowrap">{t.name}</th>)}</tr></thead>
+          <tbody>{features.groups.map(g => <React.Fragment key={g.group}>
+            <tr><td colSpan={templates.length + 1} className="px-3 pt-3 pb-1 text-[11px] text-slate-500">{g.group}{g.desc && <span className="ml-2 text-slate-600">{g.desc}</span>}</td></tr>
+            {g.features.map(f => <tr key={f.key} className="border-b border-slate-800/60"><td className="px-3 py-1.5 sticky left-0 bg-slate-900"><span className="flex items-center gap-1.5 whitespace-nowrap">{f.label}<InfoTip title={f.label} text={f.desc} /></span></td>
+              {templates.map(t => { const r = t.spec[f.key] || "allow"; return <td key={t.id} className={`text-center text-xs ${RULE[r][1]}`}>{r === "allow" ? "✓" : RULE[r][0]}</td>; })}</tr>)}
+          </React.Fragment>)}</tbody></table><div className="px-3 py-2 border-t border-slate-800"><RuleLegend features={features} /></div></div>}
+      {edit && <TemplateEditor tpl={edit} features={features} servers={servers} onClose={() => setEdit(null)} onSaved={(t, reapply) => { setEdit(null); reloadTpl(); reload(); if (reapply) setApply({ ...t, _onlyBound: true }); }} />}
+      {apply && <ApplyToServersDialog template={templates.find(t => t.id === apply.id) || apply} onlyBound={apply._onlyBound} servers={servers} onClose={() => setApply(null)} onDone={() => { setApply(null); setTimeout(reload, 1500); }} />}
+    </div>
+  );
+}
+
+function TemplateEditor({ tpl, features, servers, onClose, onSaved }) {
+  const [name, setName] = useState(tpl.name || ""); const [level, setLevel] = useState(tpl.level || "中"); const [desc, setDesc] = useState(tpl.description || "");
+  const [spec, setSpec] = useState({ ...tpl.spec }); const [busy, setBusy] = useState(false);
+  const boundN = tpl.id ? servers.filter(s => s.template && s.template.id === tpl.id).length : 0;
+  const go = async () => {
+    if (!name.trim()) { fail("请填写模板名称"); return; }
+    setBusy(true);
+    try {
+      const body = { name, level, description: desc, spec };
+      const t = tpl.id ? await put(`/api/templates/${tpl.id}`, body) : await post("/api/templates", body);
+      ok(tpl.id ? `已保存为 v${t.version}` : "模板已创建");
+      const reapply = boundN > 0 && await Confirm.ask({ title: "重新应用", message: `${boundN} 台服务器正在使用此模板。修改后它们的实际权限不会自动变化，是否现在重新应用？`, okText: "选择服务器并应用" });
+      onSaved(t, reapply);
+    } catch (e) { fail(e.message); setBusy(false); }
+  };
+  return (
+    <Modal title={tpl.id ? `编辑模板 · ${tpl.name}` : "新建权限模板"} onClose={onClose} width="max-w-4xl" footer={<><Btn onClick={onClose}>取消</Btn><Btn color="blue" onClick={go} disabled={busy}>保存</Btn></>}>
+      <div className="grid grid-cols-4 gap-3 mb-4">
+        <div className="col-span-2"><Field label="名称"><Input value={name} onChange={e => setName(e.target.value)} className="w-full" /></Field></div>
+        <Field label="安全等级"><Select value={level} onChange={e => setLevel(e.target.value)} className="w-full">{["低", "中", "高", "最高"].map(l => <option key={l}>{l}</option>)}</Select></Field>
+        <div />
+        <div className="col-span-4"><Field label="适用场景说明"><Input value={desc} onChange={e => setDesc(e.target.value)} className="w-full" /></Field></div>
+      </div>
+      <PermEditor features={features} spec={spec} onChange={setSpec} />
+      {tpl.builtin && <div className="text-xs text-slate-500 mt-3">这是内置模板，可以修改但不能删除。</div>}
+    </Modal>
+  );
+}
+
+function ApplyToServersDialog({ template, servers, onlyBound, onClose, onDone }) {
+  const boundIds = servers.filter(s => s.template && s.template.id === template.id).map(s => s.instance_id);
+  const outdatedIds = servers.filter(s => s.template && s.template.id === template.id && s.template.outdated).map(s => s.instance_id);
+  const [sel, setSel] = useState(onlyBound ? boundIds : []); const [busy, setBusy] = useState(false);
+  const picked = servers.filter(s => sel.includes(s.instance_id));
+  const stopped = picked.filter(s => s.state !== "running").length; const conn = picked.filter(s => (s.inspection || {}).connections > 0);
+  const go = async () => {
+    if (!sel.length) { fail("请至少选择一台服务器"); return; }
+    if (conn.length && !await Confirm.ask({ title: "有用户正在连接", message: `${conn.length} 台服务器有用户正在使用，应用权限会重建 DCV 会话，这些用户需要重新连接。是否继续？`, list: conn.map(s => `${s.name}（${s.assignee || "未知使用人"}）`), okText: "继续应用" })) return;
+    setBusy(true);
+    try { const r = await post("/api/jobs/apply-template", { instance_ids: sel, template_id: template.id }); ok(`已创建任务 #${r.job_id}`); onDone(); } catch (e) { fail(e.message); setBusy(false); }
+  };
+  return (
+    <Modal title={`应用「${template.name}」到服务器`} onClose={onClose} width="max-w-3xl" footer={<><Btn onClick={onClose}>取消</Btn><Btn color="indigo" onClick={go} disabled={busy || !sel.length}>应用到 {sel.length} 台</Btn></>}>
+      <div className="flex gap-2 mb-3">
+        <Btn small color="ghost" onClick={() => setSel(boundIds)} disabled={!boundIds.length}>选择使用此模板的 {boundIds.length} 台</Btn>
+        <Btn small color="ghost" onClick={() => setSel(outdatedIds)} disabled={!outdatedIds.length}>仅选待重新应用的 {outdatedIds.length} 台</Btn>
+      </div>
+      <ServerPicker servers={servers} value={sel} onChange={setSel} />
+      <div className="text-xs text-slate-500 mt-3 space-y-0.5">
+        {stopped > 0 && <div className="text-amber-300">所选中 {stopped} 台未运行，将跳过。</div>}
+        <div>每台主机下发后都会核对权限文件和会话属主，核对通过才记为成功。</div>
+      </div>
+    </Modal>
+  );
+}
+
+// ============================================================
+// 任务中心
+// ============================================================
+const JOB_ST = { running: ["执行中", "text-sky-300"], success: ["成功", "text-emerald-300"], partial: ["部分失败", "text-amber-300"], failed: ["失败", "text-rose-300"] };
+const ITEM_ST = { pending: ["等待", "text-slate-400"], running: ["执行中", "text-sky-300"], success: ["成功", "text-emerald-300"], failed: ["失败", "text-rose-300"], skipped: ["跳过", "text-slate-400"] };
+
+function JobsPage({ reload, openJob, setOpenJob }) {
+  const [jobs, setJobs] = useState(null);
+  const load = useCallback(() => api("/api/jobs?limit=100").then(d => setJobs(d.jobs)).catch(e => fail(e.message)), []);
+  const anyRunning = jobs && jobs.some(j => j.status === "running");
+  useEffect(() => { load(); const t = setInterval(load, anyRunning ? 2500 : 10000); return () => clearInterval(t); }, [load, anyRunning]);
+  return (
+    <div>
+      <div className="bg-slate-900 border border-slate-700 rounded-xl overflow-hidden">
+        <table className="w-full text-sm">
+          <thead className="text-xs text-slate-400 border-b border-slate-700"><tr><th className="text-left px-3 py-2">#</th><th className="text-left px-3">任务</th><th className="text-left px-3 w-56">进度</th><th className="text-left px-3">状态</th><th className="text-left px-3">发起人</th><th className="text-left px-3">开始时间</th><th className="text-left px-3">耗时</th></tr></thead>
+          <tbody>
+            {jobs && jobs.map(j => <tr key={j.id} className="border-b border-slate-800 hover:bg-slate-800/50 cursor-pointer" onClick={() => setOpenJob(j.id)}>
+              <td className="px-3 py-2.5 text-slate-500">{j.id}</td><td className="px-3">{j.title}</td>
+              <td className="px-3"><div className="flex items-center gap-2"><div className="flex-1 h-1.5 bg-slate-800 rounded overflow-hidden flex">
+                <div className="bg-emerald-500 h-1.5" style={{ width: ((j.done - j.failed) * 100 / j.total) + "%" }} /><div className="bg-rose-500 h-1.5" style={{ width: (j.failed * 100 / j.total) + "%" }} /></div>
+                <span className="text-xs text-slate-400 w-14 text-right">{j.done}/{j.total}</span></div></td>
+              <td className={`px-3 ${JOB_ST[j.status][1]}`}>{JOB_ST[j.status][0]}{j.failed > 0 && <span className="text-xs text-rose-300 ml-1">（{j.failed} 失败）</span>}</td>
+              <td className="px-3 text-slate-400">{j.operator}</td><td className="px-3 text-slate-400 whitespace-nowrap">{fmtT(j.created_at)}</td>
+              <td className="px-3 text-slate-400">{j.finished_at ? Math.max(1, Math.round(j.finished_at - j.created_at)) + " 秒" : "…"}</td>
+            </tr>)}
+            {jobs && jobs.length === 0 && <tr><td colSpan="7" className="text-center text-slate-500 py-10">暂无任务。批量开关机、应用模板、巡检都会在这里显示逐台结果。</td></tr>}
+            {!jobs && <tr><td colSpan="7" className="text-center text-slate-500 py-10">加载中…</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      {openJob && <JobDialog id={openJob} onClose={() => setOpenJob(null)} onRetried={(nid) => { setOpenJob(nid); load(); }} reload={reload} />}
+    </div>
+  );
+}
+
+function JobDialog({ id, onClose, onRetried, reload }) {
+  const [j, setJ] = useState(null); const [onlyFail, setOnlyFail] = useState(false);
+  useEffect(() => { let stop = false; const poll = async () => { try { const d = await api(`/api/jobs/${id}`); if (stop) return; setJ(d); if (d.status === "running") setTimeout(poll, 2000); else reload(); } catch (e) { fail(e.message); } }; poll(); return () => { stop = true; }; }, [id]);
+  if (!j) return null;
+  const failedIds = j.items.filter(x => x.status === "failed").map(x => x.instance_id);
+  const retry = async () => {
+    try {
+      const body = { instance_ids: failedIds }; let path = "/api/jobs/inspect";
+      if (j.type === "power") { path = "/api/jobs/power"; body.action = j.params.action; }
+      if (j.type === "migrate") { path = "/api/jobs/migrate"; Object.assign(body, j.params); }
+      if (j.type === "terminate") { path = "/api/jobs/terminate"; body.backup = !!j.params.backup; }
+      if (j.type === "apply_template") { path = "/api/jobs/apply-template"; body.template_id = j.params.template_id; }
+      const r = await post(path, body); ok(`已创建重试任务 #${r.job_id}`); onRetried(r.job_id);
+    } catch (e) { fail(e.message); }
+  };
+  const items = onlyFail ? j.items.filter(x => x.status === "failed") : j.items;
+  return (
+    <Modal title={`任务 #${j.id} · ${j.title}`} onClose={onClose} width="max-w-3xl" footer={<>
+      {failedIds.length > 0 && j.status !== "running" && can("lead") && <Btn color="amber" onClick={retry}>重试失败的 {failedIds.length} 台</Btn>}<Btn onClick={onClose}>关闭</Btn></>}>
+      <div className="flex items-center gap-4 text-sm mb-3">
+        <span className={JOB_ST[j.status][1]}>{JOB_ST[j.status][0]}</span><span className="text-slate-400">完成 {j.done}/{j.total}</span>{j.failed > 0 && <span className="text-rose-300">失败 {j.failed}</span>}
+        <span className="text-slate-500 text-xs">{j.operator} · {fmtT(j.created_at)}</span>
+        {j.failed > 0 && <label className="ml-auto text-xs text-slate-400 flex items-center gap-1.5"><input type="checkbox" checked={onlyFail} onChange={e => setOnlyFail(e.target.checked)} />只看失败</label>}
+      </div>
+      <table className="w-full text-sm"><tbody>{items.map(x => <tr key={x.id} className="border-b border-slate-800">
+        <td className="py-2 pr-3 whitespace-nowrap">{x.name || x.instance_id}</td><td className={`pr-3 whitespace-nowrap ${ITEM_ST[x.status][1]}`}>{ITEM_ST[x.status][0]}</td>
+        <td className="text-xs text-slate-400">{x.message}</td><td className="text-xs text-slate-500 text-right whitespace-nowrap">{x.started_at && x.finished_at ? Math.max(1, Math.round(x.finished_at - x.started_at)) + " 秒" : ""}</td></tr>)}</tbody></table>
+    </Modal>
+  );
+}
+// ============================================================
+// 运维对话框：删除、迁移、改机型
+// ============================================================
+// 可用区列表（无容量检测）：/api/zones 返回 [{az, subnet, offered}]
+const zonesUrl = (region, type) => `/api/zones?region=${encodeURIComponent(region || (CFG && CFG.region) || "")}${type ? "&instance_type=" + encodeURIComponent(type) : ""}`;
+function TerminateDialog({ servers, onClose, onDone }) {
+  const conn = servers.filter(x => x.state === "running" && ((x.inspection || {}).connections || 0) > 0);
+  const busy = servers.filter(x => x.busy);
+  const [backup, setBackup] = useState(false); const [force, setForce] = useState(false);
+  const [typed, setTyped] = useState(""); const [sending, setSending] = useState(false);
+  const word = servers.length === 1 ? (servers[0].name || servers[0].instance_id) : `删除 ${servers.length} 台`;
+  const go = async () => {
+    setSending(true);
+    try { const r = await post("/api/jobs/terminate", { instance_ids: servers.map(x => x.instance_id), backup, force_connected: force });
+      ok(`删除任务 #${r.job_id} 已开始${backup ? "，备份完成后才会删除" : ""}，可在「任务中心」查看`); onDone(); }
+    catch (e) { fail(e.message); setSending(false); }
+  };
+  return <Modal title={`删除服务器（${servers.length} 台）`} onClose={onClose} width="max-w-xl" footer={<><Btn onClick={onClose}>取消</Btn>
+      <Btn color="red" onClick={go} disabled={sending || typed !== word || busy.length > 0 || (conn.length > 0 && !force)}>{sending ? "提交中…" : "确认删除"}</Btn></>}>
+    <div className="bg-rose-500/10 border border-rose-500/40 rounded-lg px-3 py-2 text-sm text-rose-200 mb-3">
+      删除后实例和系统盘无法恢复，服务器上的用户文件会一并删除。</div>
+    <div className="max-h-40 overflow-auto scrollbar mb-3 space-y-1">{servers.map(x => <div key={x.instance_id} className="flex justify-between text-sm bg-slate-800/40 rounded px-3 py-1.5">
+      <span>{x.name || x.instance_id}<span className="text-xs text-slate-500 ml-2">{x.assignee || ""} {multiRegion() ? regionShort(x.region) : ""} {x.instance_type}</span></span>
+      <span className="text-xs">{x.busy ? <span className="text-amber-300">有任务进行中</span> : (x.state === "running" && ((x.inspection || {}).connections || 0) > 0) ? <span className="text-rose-300">{x.inspection.connections} 人连接中</span> : <StateDot state={x.state} />}</span></div>)}</div>
+    {busy.length > 0 && <div className="text-xs text-amber-300 mb-2">{busy.length} 台有未完成的任务，请等任务结束后再删除。</div>}
+    {conn.length > 0 && <label className="flex items-start gap-2 text-sm mb-2 text-rose-200"><input type="checkbox" className="mt-0.5" checked={force} onChange={e => setForce(e.target.checked)} />
+      <span>{conn.length} 台有用户正在连接，仍然删除（会立即中断其工作）</span></label>}
+    <label className="flex items-start gap-2 text-sm mb-3"><input type="checkbox" className="mt-0.5" checked={backup} onChange={e => setBackup(e.target.checked)} />
+      <span>删除前先制作备份快照（推荐）<div className="text-xs text-slate-500">包含全部磁盘，完成后才删除服务器（约 5–20 分钟）。备份显示在「快照与镜像」中，可用来恢复；快照存储约 $0.054/GB·月，按磁盘已用空间计费，不用时可在快照页删除。</div></span></label>
+    <div className="text-xs text-slate-400 mb-3">同时会清理：权限模板绑定、自定义权限、备注、巡检记录；弹性 IP 会解除关联但保留在账号中。</div>
+    <L t={<>请输入 <span className="font-mono text-rose-300">{word}</span> 确认</>}><Input className="w-full" value={typed} onChange={e => setTyped(e.target.value)} autoFocus /></L>
+  </Modal>;
+}
+
+function MigrateDialog({ servers, onClose, onDone }) {
+  const stopped = servers.filter(s => s.state === "stopped");
+  const [zinfo, setZinfo] = useState(null); const [zone, setZone] = useState("auto"); const [type, setType] = useState("");
+  const [delOld, setDelOld] = useState(true); const [keepStopped, setKeepStopped] = useState(false); const [busy, setBusy] = useState(false);
+  useEffect(() => { api(zonesUrl(stopped[0] ? stopped[0].region : null)).then(setZinfo).catch(e => fail(e.message)); }, []);
+  const srcRegions = [...new Set(stopped.map(s => s.region))];
+  const srcZones = [...new Set(stopped.map(s => s.az))]; const srcTypes = [...new Set(stopped.map(s => s.instance_type))];
+  const effType = type || (srcTypes.length === 1 ? srcTypes[0] : "");
+  const zones = zinfo ? zinfo.zones : [];
+  const st = (az) => { const z = zones.find(x => x.az === az); return z && effType && z.offered[effType] === false ? ["不提供该机型", "text-slate-500"] : null; };
+  const go = async () => {
+    const msg = `将把 ${stopped.length} 台服务器迁移到${zone === "auto" ? "其他可用区（按顺序尝试）" : " " + zone}。\n\n· 先制作镜像再创建新服务器；目标可用区都没有容量时删除镜像，原服务器不变\n· 每台约 10–30 分钟，期间无法使用\n· 实例 ID、公网和私网 IP 会变化（弹性 IP 会自动转移），用户需使用新的连接地址\n· 系统盘、DCV 配置、用户文件、权限模板、项目与使用人全部保留\n· ${delOld ? "新服务器验证通过后删除原服务器" : "原服务器保留（已停止，不再纳管）"}；迁移备份镜像保留在「快照与镜像」中`;
+    if (!await Confirm.ask({ title: "迁移可用区", message: msg, list: stopped.map(s => `${s.name || s.instance_id}（${s.az}）`), danger: true, okText: "开始迁移", typeToConfirm: stopped.length >= 3 ? String(stopped.length) : null })) return;
+    setBusy(true);
+    try { const r = await post("/api/jobs/migrate", { instance_ids: stopped.map(s => s.instance_id), target_zone: zone, instance_type: type || null, delete_old: delOld, keep_stopped: keepStopped });
+      ok(`迁移任务 #${r.job_id} 已开始，可在「任务中心」查看每台进度`); onDone(); } catch (e) { fail(e.message); setBusy(false); }
+  };
+  return <Modal title={`迁移可用区（${stopped.length} 台）`} onClose={onClose} width="max-w-2xl" footer={<><Btn onClick={onClose}>取消</Btn><Btn color="blue" onClick={go} disabled={busy || !stopped.length || srcRegions.length > 1}>{busy ? "提交中…" : "开始迁移"}</Btn></>}>
+    {servers.length > stopped.length && <div className="text-xs text-amber-300 mb-3">{servers.length - stopped.length} 台未关机，不参与迁移。迁移前请先关机。</div>}
+    {srcRegions.length > 1 && <div className="text-sm text-rose-300 mb-3">所选服务器分布在 {srcRegions.map(regionShort).join("、")}，可用区迁移只能在同一区域内进行，请按区域分别迁移。</div>}
+    <div className="text-sm text-slate-400 mb-3">{multiRegion() && srcRegions.length === 1 ? `区域 ${regionName(srcRegions[0])}，` : ""}当前位于 {srcZones.join("、") || "—"}，机型 {srcTypes.join("、") || "—"}。适合某个可用区长期缺货；偶尔缺货可稍后重试开机。</div>
+    <div className="text-xs text-slate-400 mb-1.5">目标可用区</div>
+    <div className="flex flex-wrap gap-2 mb-4">
+      <button onClick={() => setZone("auto")} className={`px-3 py-1.5 rounded-lg border text-sm ${zone === "auto" ? "border-emerald-500 bg-emerald-500/10" : "border-slate-700"}`}>自动（依次尝试）</button>
+      {zones.map(z => { const x = st(z.az); const same = srcZones.length === 1 && srcZones[0] === z.az;
+        return <button key={z.az} disabled={same} onClick={() => setZone(z.az)} className={`px-3 py-1.5 rounded-lg border text-sm ${zone === z.az ? "border-emerald-500 bg-emerald-500/10" : "border-slate-700"} ${same ? "opacity-40 cursor-not-allowed" : ""}`}>
+          {z.az}{same ? " · 当前" : x ? <span className={`ml-1 ${x[1]}`}>· {x[0]}</span> : ""}</button>; })}
+    </div>
+    <div className="text-xs text-slate-400 mb-1.5">机型</div>
+    <Select value={type} onChange={e => setType(e.target.value)} className="w-full mb-4"><option value="">保持原机型{srcTypes.length === 1 ? `（${srcTypes[0]}）` : ""}</option>{((CFG && CFG.allowed_types) || []).map(t => <option key={t} value={t}>{t}{priceOf(srcRegions[0], t) != null ? ` · ${hourly(priceOf(srcRegions[0], t))}` : ""}</option>)}</Select>
+    <label className="flex items-start gap-2 text-sm cursor-pointer mb-2"><input type="checkbox" className="mt-0.5" checked={delOld} onChange={e => setDelOld(e.target.checked)} />
+      <span>新服务器验证通过后删除原服务器<div className="text-xs text-slate-500">不勾选则保留原服务器（已停止，不再纳管，磁盘继续计费）。验证未通过时一律保留。</div></span></label>
+    <label className="flex items-start gap-2 text-sm cursor-pointer"><input type="checkbox" className="mt-0.5" checked={keepStopped} onChange={e => setKeepStopped(e.target.checked)} />
+      <span>迁移完成后关机<div className="text-xs text-slate-500">默认保持开机，用户可以直接使用。</div></span></label>
+  </Modal>;
+}
+
+function ChangeTypeDialog({ inst, preset, onClose, onDone }) {
+  const types = ((CFG && CFG.allowed_types) || []).filter(t => t !== inst.instance_type);
+  const [t, setT] = useState(preset || types[0]); const [busy, setBusy] = useState(false);
+  const go = async () => { setBusy(true); try { await post(`/api/instances/${inst.instance_id}/type`, { instance_type: t }); ok(`已改为 ${t}`); onDone(); } catch (e) { fail(e.message); setBusy(false); } };
+  return <Modal title={`更改机型 · ${inst.name}`} onClose={onClose} footer={<><Btn onClick={onClose}>取消</Btn><Btn color="blue" onClick={go} disabled={busy || !t}>确认更改</Btn></>}>
+    <div className="text-sm text-slate-400 mb-3">当前 {inst.instance_type}（{hourly(priceOf(inst.region, inst.instance_type))}），位于 {inst.az}。更改后实例 ID、系统盘、权限配置不变。开机时如该机型容量不足会开机失败，平台不会自动换回。</div>
+    <div className="space-y-1.5">{types.map(x =>
+      <label key={x} className={`flex items-center justify-between px-3 py-2 rounded-lg border cursor-pointer ${t === x ? "border-sky-500 bg-sky-500/10" : "border-slate-700"}`}>
+        <span className="flex items-center gap-2"><input type="radio" checked={t === x} onChange={() => setT(x)} />{x}<PriceTag region={inst.region} type={x} base={inst.instance_type} compact /></span></label>)}
+      {!types.length && <div className="text-sm text-slate-500">没有其他可选机型</div>}</div>
+  </Modal>;
+}
+
+// ============================================================
+// 快照与镜像
+// ============================================================
+const IMG_ST = { available: ["可用", "text-emerald-300"], pending: ["创建中", "text-amber-300"], failed: ["失败", "text-rose-300"] };
+
+const HUNT_ST = { running: ["进行中", "text-sky-300"], success: ["已凑满", "text-emerald-300"], stopped: ["已停止", "text-slate-300"], failed: ["已停止（出错）", "text-rose-300"], expired: ["已到截止时间", "text-amber-300"] };
+function HuntsPanel({ reload, tick }) {
+  const [list, setList] = useState(null); const [open, setOpen] = useState(null); const lastCount = useRef(-1);
+  const load = useCallback(() => api("/api/hunts?limit=20").then(d => { setList(d.hunts); const n = d.hunts.reduce((a, h) => a + h.count, 0); if (lastCount.current >= 0 && n > lastCount.current) reload(); lastCount.current = n; }).catch(() => {}), []);
+  const running = list && list.some(h => h.status === "running");
+  useEffect(() => { load(); const t = setInterval(load, running ? 5000 : 30000); return () => clearInterval(t); }, [load, running, tick]);
+  const stop = async (h) => {
+    if (!await Confirm.ask({ title: "停止持续创建", message: `停止任务 #${h.id}？已创建的 ${h.count} 台服务器会保留，不会删除。`, okText: "停止" })) return;
+    try { await post(`/api/hunts/${h.id}/stop`); ok("已发送停止，当前一轮结束后停止"); setTimeout(load, 1500); } catch (e) { fail(e.message); }
+  };
+  if (!list || !list.length) return null;
+  const shown = list.filter(h => h.status === "running" || Date.now() / 1000 - (h.finished_at || 0) < 7 * 86400);
+  if (!shown.length) return null;
+  const cur = open && list.find(h => h.id === open);
+  return <div className="bg-slate-900 border border-slate-700 rounded-xl overflow-hidden mb-4">
+    <div className="px-3 py-2 text-sm font-medium border-b border-slate-700 flex items-center justify-between"><span>持续创建任务</span><span className="text-xs text-slate-500 font-normal">机型固定，循环创建直至达到目标台数；显示进行中及近 7 天结束的任务</span></div>
+    <table className="w-full text-sm">
+      <thead className="text-xs text-slate-400 border-b border-slate-700"><tr><th className="text-left px-3 py-2">#</th><th className="text-left px-3">机型 / 名称</th><th className="text-left px-3 w-56">进度</th><th className="text-left px-3">状态</th><th className="text-left px-3">已尝试</th><th className="text-left px-3">最近结果</th><th className="text-right px-3">操作</th></tr></thead>
+      <tbody>{shown.map(h => { const last = h.events.length ? h.events[h.events.length - 1] : null; const st = HUNT_ST[h.status] || [h.status, ""];
+        return <tr key={h.id} className="border-b border-slate-800">
+          <td className="px-3 py-2.5 text-slate-500">{h.id}</td>
+          <td className="px-3"><div className="font-medium">{h.instance_type}</div><div className="text-[11px] text-slate-500">{h.name}{(h.params.mgmt || {}).project ? " · 项目 " + h.params.mgmt.project : ""}{multiRegion() ? " · " + regionShort(h.region) : ""} · {h.params.zones && h.params.zones.length ? h.params.zones.join("、") : "全部可用区"}</div></td>
+          <td className="px-3"><div className="flex items-center gap-2"><div className="flex-1 h-1.5 bg-slate-800 rounded overflow-hidden"><div className="bg-emerald-500 h-1.5" style={{ width: (h.count * 100 / h.target) + "%" }} /></div><span className="text-xs text-slate-300 w-14 text-right">{h.count}/{h.target}</span></div></td>
+          <td className={`px-3 whitespace-nowrap ${st[1]}`}>{h.status === "running" && <span className="inline-block w-2 h-2 rounded-full bg-sky-400 animate-pulse mr-1.5" />}{st[0]}</td>
+          <td className="px-3 text-xs text-slate-400 whitespace-nowrap">{h.rounds} 轮 / {h.attempts} 次<div className="text-[11px] text-slate-500">已持续 {fmtDur((h.finished_at || Date.now() / 1000) - h.created_at)}</div></td>
+          <td className="px-3 text-xs text-slate-400 max-w-xs truncate" title={h.last_error || (last && last.msg) || ""}>{h.status === "running" && h.last_error ? h.last_error : (last ? last.msg : "—")}</td>
+          <td className="px-3 text-right whitespace-nowrap space-x-1.5"><Btn small color="ghost" onClick={() => setOpen(h.id)}>详情</Btn>{h.status === "running" && can("lead") && <Btn small color="red" onClick={() => stop(h)}>停止</Btn>}</td>
+        </tr>; })}</tbody>
+    </table>
+    {cur && <Modal title={`持续创建任务 #${cur.id} · ${cur.instance_type}`} onClose={() => setOpen(null)} width="max-w-2xl">
+      <div className="grid grid-cols-2 gap-x-6 text-sm mb-3">
+        <KV k="快照" v={cur.image_id} mono /><KV k="区域" v={regionName(cur.region)} /><KV k="目标 / 已创建" v={`${cur.target} / ${cur.count}`} /><KV k="状态" v={(HUNT_ST[cur.status] || [cur.status])[0]} />
+        <KV k="重试间隔" v={`${cur.params.interval_sec} 秒`} /><KV k="截止" v={cur.params.deadline ? fmtT(cur.params.deadline) : "不限时"} />
+        <KV k="发起人" v={cur.operator} /><KV k="开始时间" v={fmtT(cur.created_at)} />
+      </div>
+      {cur.created.length > 0 && <><div className="text-xs text-slate-400 mb-1">已创建的服务器</div>
+        <div className="flex flex-wrap gap-1.5 mb-3">{cur.created.map(c => <span key={c.id} className="text-[11px] font-mono px-1.5 py-0.5 rounded border border-slate-700">{c.id} · {c.az}</span>)}</div></>}
+      <div className="text-xs text-slate-400 mb-1">事件（最近 60 条；每轮都无容量时不逐条记录）</div>
+      <div className="max-h-72 overflow-y-auto scrollbar text-xs space-y-1">{[...cur.events].reverse().map((e, k) => <div key={k} className="flex gap-3"><span className="text-slate-500 whitespace-nowrap">{fmtT(e.at)}</span><span className="text-slate-300">{e.msg}</span></div>)}</div>
+    </Modal>}
+  </div>;
+}
+
+function ImagesPage({ servers, templates, summary, reload }) {
+  const [data, setData] = useState(null); const [launch, setLaunch] = useState(null); const [pick, setPick] = useState(false); const [snapFor, setSnapFor] = useState(null); const [copy, setCopy] = useState(null); const [huntTick, setHuntTick] = useState(0);
+  const load = useCallback(() => api("/api/images").then(setData).catch(e => fail(e.message)), []);
+  const pending = data && data.images.some(i => i.state === "pending");
+  useEffect(() => { load(); const t = setInterval(load, pending ? 15000 : 60000); return () => clearInterval(t); }, [load, pending]);
+  const remove = async (img) => {
+    if (!await Confirm.ask({ title: "删除快照", message: `删除快照「${img.name}」？将同时删除其 EBS 快照，不可恢复。已用它创建的服务器不受影响。`, danger: true, okText: "删除", typeToConfirm: img.name })) return;
+    try { await del(`/api/images/${img.image_id}?region=${img.region}`); ok("已删除"); load(); } catch (e) { fail(e.message); }
+  };
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-3">
+        <div className="text-sm text-slate-400">快照（AMI 镜像）包含系统盘全部内容：DCV、GPU 驱动、已安装软件。用标准镜像批量创建服务器，保证环境一致。</div>
+        {can("lead") && <Btn color="blue" onClick={() => setPick(true)}>从服务器创建快照</Btn>}
+      </div>
+      <HuntsPanel reload={reload} tick={huntTick} />
+      <div className="bg-slate-900 border border-slate-700 rounded-xl overflow-hidden">
+        <table className="w-full text-sm">
+          <thead className="text-xs text-slate-400 border-b border-slate-700"><tr><th className="text-left px-3 py-2">名称</th>{multiRegion() && <th className="text-left px-3">区域</th>}<th className="text-left px-3">状态</th><th className="text-left px-3">来源服务器</th><th className="text-left px-3">大小</th><th className="text-left px-3">创建时间</th><th className="text-right px-3">操作</th></tr></thead>
+          <tbody>
+            {data && data.images.map(img => <tr key={img.image_id} className="border-b border-slate-800">
+              <td className="px-3 py-2.5"><div className="font-medium">{img.name}</div><div className="text-[11px] text-slate-500 font-mono">{img.image_id}{img.description && !img.description.startsWith("DCV snapshot") ? " · " + img.description : ""}</div></td>
+              {multiRegion() && <td className="px-3 whitespace-nowrap">{regionShort(img.region)}{img.copied_from && <div className="text-[11px] text-slate-500">复制自 {regionShort(img.copied_from.split("/")[0])}</div>}</td>}
+              <td className={`px-3 ${(IMG_ST[img.state] || ["", ""])[1]}`}>{(IMG_ST[img.state] || [img.state])[0]}</td>
+              <td className="px-3 text-slate-300">{img.source_name || img.source_instance || "—"}</td><td className="px-3 text-slate-400">{img.size_gb} GiB</td>
+              <td className="px-3 text-slate-400 whitespace-nowrap">{fmtT(img.created)}</td>
+              <td className="px-3 text-right whitespace-nowrap space-x-1.5">{can("lead") && <Btn small color="green" disabled={img.state !== "available"} onClick={() => setLaunch(img)}>创建服务器</Btn>}
+                {can("admin") && <>{multiRegion() && <Btn small color="ghost" disabled={img.state !== "available"} onClick={() => setCopy(img)}>复制到区域</Btn>}<Btn small color="ghost" onClick={() => remove(img)}>删除</Btn></>}</td>
+            </tr>)}
+            {data && data.images.length === 0 && <tr><td colSpan="6" className="text-center text-slate-500 py-10">暂无快照。把配置好软件的服务器做成快照后，就可以一次创建多台相同的服务器。</td></tr>}
+            {!data && <tr><td colSpan="6" className="text-center text-slate-500 py-10">加载中…</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      {pick && <Modal title="选择要做快照的服务器" onClose={() => setPick(false)}>
+        <div className="space-y-1 max-h-96 overflow-y-auto scrollbar">{servers.map(s => <button key={s.instance_id} onClick={() => { setPick(false); setSnapFor(s); }} className="w-full text-left flex items-center justify-between px-3 py-2 rounded-lg hover:bg-slate-800">
+          <span>{s.name || s.instance_id}<span className="text-xs text-slate-500 ml-2">{multiRegion() ? regionShort(s.region) + " · " : ""}{s.project}</span></span><StateDot state={s.state} /></button>)}</div></Modal>}
+      {copy && <CopyImageDialog img={copy} images={data ? data.images : []} onClose={() => setCopy(null)} onDone={() => { setCopy(null); load(); }} />}
+      {snapFor && <SnapshotDialog inst={snapFor} onClose={() => { setSnapFor(null); setTimeout(load, 2000); }} />}
+      {launch && data && <LaunchDialog img={launch} types={data.allowed_types} templates={templates} summary={summary} onClose={() => setLaunch(null)} onDone={() => { setLaunch(null); setHuntTick(x => x + 1); setTimeout(reload, 3000); }} />}
+    </div>
+  );
+}
+
+function CopyImageDialog({ img, images, onClose, onDone }) {
+  const targets = ((CFG && CFG.regions) || []).filter(r => r !== img.region);
+  const has = (r) => images.some(x => x.region === r && (x.copied_from === `${img.region}/${img.image_id}` || (x.name === img.name && x.state !== "failed")));
+  const [sel, setSel] = useState(targets.filter(r => !has(r))); const [busy, setBusy] = useState(false);
+  const go = async () => {
+    setBusy(true);
+    try { const r = await post(`/api/images/${img.image_id}/copy`, { regions: sel });
+      ok(`已开始复制到 ${r.copies.map(c => regionShort(c.region)).join("、")}，约 10–40 分钟完成（状态显示为「创建中」）`); if (r.errors.length) warn(r.errors.join("；")); onDone(); }
+    catch (e) { fail(e.message); setBusy(false); }
+  };
+  return <Modal title={`复制快照到其他区域 · ${img.name}`} onClose={onClose} footer={<><Btn onClick={onClose}>取消</Btn><Btn color="blue" onClick={go} disabled={busy || !sel.length}>开始复制</Btn></>}>
+    <div className="text-sm text-slate-400 mb-3">快照是区域级资源。复制到其他区域后，可在那里用同一套系统环境（DCV、驱动、软件）批量创建服务器。源区域：{regionName(img.region)}，大小 {img.size_gb} GiB。</div>
+    <div className="space-y-1.5">{targets.map(r => <label key={r} className={`flex items-center justify-between px-3 py-2 rounded-lg border cursor-pointer ${sel.includes(r) ? "border-sky-500 bg-sky-500/10" : "border-slate-700"}`}>
+      <span><input type="checkbox" className="mr-2" checked={sel.includes(r)} onChange={() => setSel(toggle(sel, r))} />{regionName(r)}</span>
+      {has(r) && <span className="text-xs text-amber-300">该区域已有同名快照</span>}</label>)}</div>
+    <div className="text-xs text-slate-500 mt-3">跨区域复制按数据传输量计费（约 $0.02/GB），目标区域另行按快照存储计费。</div>
+  </Modal>;
+}
+
+function LaunchDialog({ img, types, templates, summary, onClose, onDone }) {
+  const std = templates.find(t => t.key === "standard-office");
+  const myProjects = (summary && summary.my_projects) || null;   // null = 管理员（不限项目）
+  const [type, setType] = useState(types[0] ? types[0].type : ""); const [name, setName] = useState((img.source_name || "dcv") + "-new"); const [count, setCount] = useState(1);
+  const [project, setProject] = useState(myProjects ? (myProjects[0] || "") : ""); const [assignee, setAssignee] = useState(""); const [dept, setDept] = useState("");
+  const [tid, setTid] = useState(std ? std.id : ""); const [busy, setBusy] = useState(false);
+  const [zone, setZone] = useState("auto"); const [zinfo, setZinfo] = useState(null);
+  const [mode, setMode] = useState("once"); const [hZones, setHZones] = useState([]); const [interval, setIntervalSec] = useState(15); const [hours, setHours] = useState(0);
+  const hunt = mode === "hunt";
+  useEffect(() => { api(zonesUrl(img.region)).then(setZinfo).catch(() => setZinfo({ zones: [] })); }, []);
+  const zonesOk = zinfo ? zinfo.zones.filter(z => z.offered[type]) : [];
+  useEffect(() => { setHZones(hZones.filter(z => zonesOk.some(x => x.az === z))); if (zone !== "auto" && zone !== "spread" && !zonesOk.some(x => x.az === zone)) setZone("auto"); }, [type, zinfo]);
+  const max = hunt ? ((CFG && CFG.max_hunt_count) || 100) : ((CFG && CFG.max_launch_count) || 20); const t = types.find(x => x.type === type);
+  useEffect(() => { if (count > max) setCount(max); }, [max]);
+  const names = count > 1 ? Array.from({ length: Math.min(count, 3) }, (_, n) => `${name}-${String(n + 1).padStart(2, "0")}`).join("、") + (count > 3 ? ` … ${name}-${String(count).padStart(2, "0")}` : "") : name;
+  const needProject = myProjects !== null && !project;
+  const body = { instance_type: type, name, project, assignee: count === 1 ? assignee : "", department: dept, template_id: tid ? Number(tid) : null };
+  const goHunt = async () => {
+    const p = priceOf(img.region, type);
+    if (!await Confirm.ask({ title: "持续创建服务器", message: `将在 ${regionName(img.region)} 持续尝试从快照「${img.name}」创建 ${count} 台 ${type}，直到凑满 ${count} 台${Number(hours) > 0 ? `或满 ${hours} 小时` : ""}为止。\n\n· 机型固定为 ${type}，不会换成其他机型\n· 可用区：${hZones.length ? hZones.join("、") : "全部可用区轮流尝试"}；每 ${interval} 秒一轮\n· 每开出一台立即开机并开始计费${p != null ? `（${hourly(p)}/台）` : ""}\n· 可在「快照与镜像」页随时停止；已创建的服务器保留${project ? `\n· 项目：${project}` : ""}\n\n名称：${names}`, okText: `开始持续创建`, typeToConfirm: count >= 5 ? String(count) : null })) return;
+    setBusy(true);
+    try { const r = await post(`/api/images/${img.image_id}/hunt`, { ...body, target: count, zones: hZones, interval_sec: Number(interval), max_hours: Number(hours) || 0 });
+      ok(`已开始持续创建任务 #${r.hunt_id}，进度见本页上方「持续创建任务」`); onDone(); }
+    catch (e) { fail(e.message); setBusy(false); }
+  };
+  const go = async () => {
+    if (hunt) return goHunt();
+    if (!await Confirm.ask({ title: "创建服务器", message: `将在 ${regionName(img.region)} 从快照「${img.name}」创建 ${count} 台 ${type}（${t ? `${t.cpu} vCPU / ${gib(t.memory_mib)}` : ""}），创建后立即开机并开始计费。${priceOf(img.region, type) != null ? `\n\n费用：${hourly(priceOf(img.region, type))} × ${count} 台 = $${(priceOf(img.region, type) * count).toFixed(2)}/小时；按每天 8 小时×22 天约 ${usd(priceOf(img.region, type) * count * WORK_HOURS, 0)}/月（不含磁盘等）。` : ""}${project ? `\n\n项目：${project}` : ""}\n\n名称：${names}`, okText: `创建 ${count} 台`, typeToConfirm: count >= 5 ? String(count) : null })) return;
+    setBusy(true);
+    try { const r = await post(`/api/images/${img.image_id}/launch`, { ...body, count, zone }); ok(`已创建 ${r.instance_ids.length} 台服务器（${Object.entries(r.zones).map(([z, n]) => `${z} ${n} 台`).join("，")}），约 5–10 分钟后可连接`); if (r.warning) warn(r.warning); onDone(); }
+    catch (e) { fail(e.message); setBusy(false); }
+  };
+  const ZoneChip = ({ k, label, on, onClick, check }) => <label onClick={check ? undefined : onClick} className={`text-xs px-2.5 py-1.5 rounded-lg border cursor-pointer ${on ? "border-emerald-500 bg-emerald-500/10" : "border-slate-700 hover:border-slate-500"}`}>
+    {check && <input type="checkbox" className="mr-1.5 align-middle" checked={on} onChange={onClick} />}{label}</label>;
+  return (
+    <Modal title={`从快照创建服务器 · ${img.name}${multiRegion() ? " · " + regionShort(img.region) : ""}`} onClose={onClose} width="max-w-2xl" footer={<><Btn onClick={onClose}>取消</Btn><Btn color="green" onClick={go} disabled={busy || !name.trim() || needProject || !type}>{busy ? (hunt ? "提交中…" : "创建中…") : hunt ? `持续创建直至 ${count} 台` : `创建 ${count} 台`}</Btn></>}>
+      <Mode value={mode} onChange={setMode} items={[["once", "立即创建（容量不足即返回）"], ["hunt", "持续创建直至凑满（GPU 紧张时用）"]]} />
+      {hunt && <div className="text-xs text-amber-200/90 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2 mb-3">后台按间隔循环调用创建接口，每轮依次尝试所选可用区、每次请求剩余台数，能开出几台收几台，直到达到目标台数。<b>机型固定不变</b>。平台重启后自动继续，且不会多开。遇到配额不足或参数错误会停止并提示原因。</div>}
+      <div className="text-xs text-slate-400 mb-3">系统盘 {Math.max(img.size_gb || 0, (CFG && CFG.volume_gb) || 0)} GB（gp3）。磁盘不能小于快照本身的 {img.size_gb} GB；设置里的默认值为 {(CFG && CFG.volume_gb) || "—"} GB，取两者中较大的。</div>
+      <div className="grid grid-cols-2 gap-2 mb-4">{types.map(x => <button key={x.type} onClick={() => setType(x.type)} className={`text-left rounded-lg border p-2.5 ${type === x.type ? "border-emerald-500 bg-emerald-500/10" : "border-slate-700 hover:border-slate-500"}`}>
+        <div className="font-medium text-sm">{x.type}</div><div className="text-xs text-slate-400 mt-0.5">{x.cpu} vCPU · {gib(x.memory_mib)} 内存</div><div className="text-xs text-slate-500">显存 {gib(x.gpu_memory_mib)}</div>
+        <div className="mt-1"><PriceTag region={img.region} type={x.type} /></div></button>)}</div>
+      <datalist id="dl-g2">{summary && summary.projects.map(g => <option key={g} value={g} />)}</datalist><datalist id="dl-d2">{summary && summary.departments.map(g => <option key={g} value={g} />)}</datalist>
+      <div className="grid grid-cols-3 gap-3">
+        <div className="col-span-2"><Field label="名称" hint={count > 1 ? "将生成：" + names : ""}><Input value={name} onChange={e => setName(e.target.value)} className="w-full" /></Field></div>
+        <Field label={hunt ? `目标台数（最多 ${max}）` : `数量（最多 ${max}）`}><Input type="number" min="1" max={max} value={count} onChange={e => setCount(Math.max(1, Math.min(max, Number(e.target.value) || 1)))} className="w-full" /></Field>
+        <Field label={myProjects ? "项目（必选）" : "项目"} hint={myProjects && !myProjects.length ? "你还没有负责的项目，请联系管理员分配" : ""}>{myProjects
+          ? <Select value={project} onChange={e => setProject(e.target.value)} className="w-full">{myProjects.map(p => <option key={p}>{p}</option>)}</Select>
+          : <Input list="dl-g2" value={project} onChange={e => setProject(e.target.value)} placeholder="可留空" className="w-full" />}</Field>
+        <Field label="部门"><Input list="dl-d2" value={dept} onChange={e => setDept(e.target.value)} className="w-full" /></Field>
+        <Field label="使用人"><Input value={assignee} onChange={e => setAssignee(e.target.value)} disabled={count > 1} placeholder={count > 1 ? "批量创建后逐台设置" : ""} className="w-full" /></Field>
+        {hunt && <div className="col-span-3"><Field label="尝试的可用区" hint="不勾选 = 该区域全部可用区，每轮轮流尝试。系统盘和服务器绑定可用区，之后不能直接换可用区。">
+          <div className="flex flex-wrap gap-2">
+            {zonesOk.map(z => <ZoneChip key={z.az} label={z.az} check on={hZones.includes(z.az)} onClick={() => setHZones(toggle(hZones, z.az))} />)}
+            {!zinfo && <span className="text-xs text-slate-500">读取可用区中…</span>}
+            {zinfo && !zonesOk.length && <span className="text-xs text-rose-300">已配置的可用区都不提供 {type}</span>}
+          </div></Field></div>}
+        {hunt && <Field label="重试间隔（秒）" hint="最少 5 秒；被限流时自动加倍退避"><Input type="number" min="5" value={interval} onChange={e => setIntervalSec(Math.max(5, Number(e.target.value) || 15))} className="w-full" /></Field>}
+        {hunt && <Field label="最长持续（小时）" hint="0 = 不限时，直到凑满或手动停止"><Input type="number" min="0" step="0.5" value={hours} onChange={e => setHours(Math.max(0, Number(e.target.value) || 0))} className="w-full" /></Field>}
+        {hunt && <div />}
+        {!hunt && <div className="col-span-3"><Field label="可用区" hint="自动：按顺序尝试各可用区，某个可用区没有容量时换下一个；均衡分布：多台轮流放入各可用区">
+          <div className="flex flex-wrap gap-2">
+            {[["auto", "自动（依次尝试）"], ...(count > 1 ? [["spread", "多可用区均衡分布"]] : []), ...zonesOk.map(z => [z.az, z.az])].map(([k, l]) =>
+              <ZoneChip key={k} label={l} on={zone === k} onClick={() => setZone(k)} />)}
+            {!zinfo && <span className="text-xs text-slate-500">读取可用区中…</span>}
+          </div></Field></div>}
+        <div className="col-span-3"><Field label="开机后自动应用权限模板" hint="服务器首次开机、SSM 上线后自动下发，同时写入开机会话配置，避免出现 No sessions available。">
+          <Select value={tid} onChange={e => setTid(e.target.value)} className="w-full"><option value="">不自动应用（保持快照中的配置）</option>{templates.map(t => <option key={t.id} value={t.id}>{t.name}（{t.level}）</option>)}</Select></Field></div>
+      </div>
+    </Modal>
+  );
+}
+
+// ============================================================
+// 操作审计
+// ============================================================
+const AUDIT_ZH = { start: "开机", stop: "关机", reboot: "重启", permissions: "DCV 权限", snapshot: "快照", launch: "创建服务器", reset_password: "重置 DCV 密码", tags: "项目/使用人", assign: "分配给用户", rename: "重命名", login: "登录", user: "用户管理", template: "权限模板", change_type: "更改机型", hunt: "持续创建", migrate: "迁移可用区", host_agent: "主机组件", setup: "系统设置", terminate: "删除服务器" };
+function AuditPage() {
+  const [q, setQ] = useState(""); const [action, setAction] = useState(""); const [op, setOp] = useState(""); const [days, setDays] = useState(30); const [page, setPage] = useState(0);
+  const [data, setData] = useState(null); const size = 100;
+  const load = useCallback(() => { const p = new URLSearchParams({ q, action, operator: op, days, limit: size, offset: page * size }); api("/api/audit?" + p).then(setData).catch(e => fail(e.message)); }, [q, action, op, days, page]);
+  useEffect(() => { const t = setTimeout(load, 300); return () => clearTimeout(t); }, [load]);
+  const exportAll = async () => {
+    const p = new URLSearchParams({ q, action, operator: op, days, limit: 500, offset: 0 }); const d = await api("/api/audit?" + p);
+    const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const rows = d.items.map(x => [fmtT(x.ts), x.operator, AUDIT_ZH[x.action] || x.action, x.instance_name || (x.instance_id === "-" ? "" : x.instance_id), x.instance_id === "-" ? "" : x.instance_id, x.detail].map(esc).join(","));
+    const blob = new Blob(["\ufeff" + ["时间,操作人,类型,对象,实例ID,详情", ...rows].join("\r\n")], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `DCV操作审计_${new Date().toISOString().slice(0, 10)}.csv`; a.click();
+  };
+  return (
+    <div>
+      <div className="flex flex-wrap items-center gap-2 mb-3">
+        <Input placeholder="搜索实例 ID 或详情" value={q} onChange={e => { setQ(e.target.value); setPage(0); }} className="w-64" />
+        <Select value={action} onChange={e => { setAction(e.target.value); setPage(0); }}><option value="">全部类型</option>{Object.entries(AUDIT_ZH).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</Select>
+        <Select value={op} onChange={e => { setOp(e.target.value); setPage(0); }}><option value="">全部操作人</option>{data && data.operators.map(o => <option key={o}>{o}</option>)}</Select>
+        <Select value={days} onChange={e => { setDays(Number(e.target.value)); setPage(0); }}>{[1, 7, 30, 90, 365].map(d => <option key={d} value={d}>近 {d} 天</option>)}</Select>
+        <div className="ml-auto flex items-center gap-2"><span className="text-xs text-slate-500">共 {data ? data.total : "…"} 条</span><Btn small color="ghost" onClick={exportAll}>导出 CSV</Btn></div>
+      </div>
+      <div className="bg-slate-900 border border-slate-700 rounded-xl overflow-hidden">
+        <table className="w-full text-sm">
+          <thead className="text-xs text-slate-400 border-b border-slate-700"><tr><th className="text-left px-3 py-2 w-44">时间</th><th className="text-left px-3 w-28">操作人</th><th className="text-left px-3 w-28">类型</th><th className="text-left px-3 w-52">对象</th><th className="text-left px-3">详情</th></tr></thead>
+          <tbody>{data && data.items.map(x => <tr key={x.id} className="border-b border-slate-800">
+            <td className="px-3 py-2 text-slate-400 whitespace-nowrap">{fmtT(x.ts)}</td><td className="px-3">{x.operator}</td><td className="px-3 text-slate-300">{AUDIT_ZH[x.action] || x.action}</td>
+            <td className="px-3">{x.instance_id === "-" ? <span className="text-slate-600">平台</span> : <><div className="truncate">{x.instance_name || x.instance_id}</div>{x.instance_name && <div className="text-[11px] text-slate-500 font-mono">{x.instance_id}</div>}</>}</td>
+            <td className="px-3 text-slate-400">{x.detail}</td></tr>)}
+            {data && data.items.length === 0 && <tr><td colSpan="5" className="text-center text-slate-500 py-10">没有记录</td></tr>}</tbody>
+        </table>
+      </div>
+      {data && data.total > size && <div className="flex justify-center gap-2 mt-3"><Btn small disabled={page === 0} onClick={() => setPage(page - 1)}>上一页</Btn><span className="text-sm text-slate-400 px-2 py-1">{page + 1} / {Math.ceil(data.total / size)}</span><Btn small disabled={(page + 1) * size >= data.total} onClick={() => setPage(page + 1)}>下一页</Btn></div>}
+      <div className="text-xs text-slate-500 mt-3">这里是管理平台内的操作记录。AWS 控制台或 CLI 的直接操作见各服务器「运行历史」（来自 CloudTrail）。</div>
+    </div>
+  );
+}
+
+// ============================================================
+// 用户与角色
+// ============================================================
+const ROLE_DESC = { admin: "全部权限：所有服务器、用户与角色、给负责人分配项目、权限模板编辑、删除与迁移服务器、删除快照、系统设置",
+  lead: "只管理自己负责项目的服务器：开关机、巡检、应用模板与自定义权限、改机型、快照、从快照创建（含持续创建）、重置 DCV 密码、把本项目服务器分配给桌面用户",
+  desktop: "最终用户：只看到分配给自己的服务器，可自行开机、重启（不能关机）" };
+function UsersPage() {
+  const admin = can("admin");
+  const [users, setUsers] = useState(null); const [f, setF] = useState({ username: "", password: "", email: "", role: "desktop" }); const [busy, setBusy] = useState(false);
+  const [pwFor, setPwFor] = useState(null); const [assignFor, setAssignFor] = useState(null); const [projFor, setProjFor] = useState(null);
+  const load = useCallback(() => api("/api/users").then(d => setUsers(d.users)).catch(e => fail(e.message)), []);
+  useEffect(() => { load(); }, [load]);
+  const create = async () => { if (!f.username || !f.password) { fail("请填写用户名和初始密码"); return; } setBusy(true);
+    try { await post("/api/users", f); ok(`已创建用户 ${f.username}（${ROLE_ZH[f.role]}），初始密码：${f.password}${f.role === "lead" ? "。请接着为其设置负责的项目" : ""}`); setF({ username: "", password: "", email: "", role: f.role }); load(); } catch (e) { fail(e.message); } finally { setBusy(false); } };
+  const setRole = async (u, role) => { if (!await Confirm.ask({ title: "修改角色", message: `将 ${u.username} 的角色从「${ROLE_ZH[u.role]}」改为「${ROLE_ZH[role]}」？\n用户重新登录后生效。${u.role === "lead" ? "\n\n原来负责的项目会被清空。" : ""}`, okText: "确认" })) { load(); return; }
+    try { await put(`/api/users/${encodeURIComponent(u.username)}/role`, { role }); ok("角色已修改"); load(); } catch (e) { fail(e.message); load(); } };
+  const toggle = async (u) => { try { await post(`/api/users/${encodeURIComponent(u.username)}/enabled`, { enabled: !u.enabled }); ok(u.enabled ? "已禁用" : "已启用"); load(); } catch (e) { fail(e.message); } };
+  const remove = async (u) => { if (!await Confirm.ask({ title: "删除用户", message: `删除用户 ${u.username}？该用户的历史操作记录会保留。`, danger: true, okText: "删除", typeToConfirm: u.username })) return;
+    try { await del(`/api/users/${encodeURIComponent(u.username)}`); ok("已删除"); load(); } catch (e) { fail(e.message); } };
+  const servedCell = (u) => {
+    if (u.role === "desktop") return <div className="flex items-center gap-2"><span className="text-xs text-slate-300 truncate max-w-[16rem]" title={(u.instances || []).map(i => i.name || i.instance_id).join("、")}>{(u.instances || []).length ? (u.instances || []).map(i => i.name || i.instance_id).join("、") : <span className="text-amber-300">未分配</span>}</span><Btn small color="ghost" onClick={() => setAssignFor(u)}>分配服务器</Btn></div>;
+    if (u.role === "lead") return <div className="flex items-center gap-2"><span className="text-xs text-slate-300 truncate max-w-[16rem]">{(u.projects || []).length ? "项目：" + u.projects.join("、") : <span className="text-amber-300">未分配项目</span>}</span>{admin && <Btn small color="ghost" onClick={() => setProjFor(u)}>设置项目</Btn>}</div>;
+    return <span className="text-xs text-slate-500">全部服务器</span>;
+  };
+  return (
+    <div className="space-y-4">
+      {admin ? <div className="grid grid-cols-3 gap-3">{ROLES.map(r => <div key={r} className="bg-slate-900 border border-slate-700 rounded-xl p-3"><div className="font-medium text-sm">{ROLE_ZH[r]}</div><div className="text-xs text-slate-400 mt-1">{ROLE_DESC[r]}</div></div>)}</div>
+        : <div className="text-sm text-slate-400">这里列出全部桌面用户。你可以把自己负责项目（{((ME && ME.projects) || []).join("、") || "见服务器列表"}）中的服务器分配给他们；他们登录后只能对分配到的服务器开机、重启。新建用户请联系管理员。</div>}
+      {admin && <div className="bg-slate-900 border border-slate-700 rounded-xl p-4 flex flex-wrap items-end gap-3">
+        <Field label="用户名"><Input value={f.username} onChange={e => setF({ ...f, username: e.target.value })} className="w-40" /></Field>
+        <Field label="初始密码（至少 12 位，含大小写、数字、符号）"><div className="flex gap-1"><Input value={f.password} onChange={e => setF({ ...f, password: e.target.value })} className="w-44 font-mono" /><Btn small onClick={() => setF({ ...f, password: genPassword(14) })}>生成</Btn></div></Field>
+        <Field label="邮箱（可选）"><Input value={f.email} onChange={e => setF({ ...f, email: e.target.value })} className="w-52" /></Field>
+        <Field label="角色"><Select value={f.role} onChange={e => setF({ ...f, role: e.target.value })}>{ROLES.map(r => <option key={r} value={r}>{ROLE_ZH[r]}</option>)}</Select></Field>
+        <Btn color="green" onClick={create} disabled={busy}>新建用户</Btn>
+      </div>}
+      <div className="bg-slate-900 border border-slate-700 rounded-xl overflow-hidden">
+        <table className="w-full text-sm"><thead className="text-xs text-slate-400 border-b border-slate-700"><tr><th className="text-left px-3 py-2">用户名</th><th className="text-left px-3">角色</th><th className="text-left px-3">{admin ? "负责项目 / 分配的服务器" : "分配的服务器（仅显示你负责的项目）"}</th>{admin && <><th className="text-left px-3">邮箱</th><th className="text-left px-3">创建时间</th></>}<th className="text-left px-3">状态</th>{admin && <th className="text-right px-3">操作</th>}</tr></thead>
+          <tbody>{users && users.map(u => { const me = ME && u.username === ME.username; return <tr key={u.username} className="border-b border-slate-800">
+            <td className="px-3 py-2.5 font-medium">{u.username}{me && <span className="text-[10px] text-sky-300 ml-1.5">（我）</span>}</td>
+            <td className="px-3">{admin ? <Select value={u.role} disabled={me} onChange={e => setRole(u, e.target.value)}>{ROLES.map(r => <option key={r} value={r}>{ROLE_ZH[r]}</option>)}</Select> : ROLE_ZH[u.role]}</td>
+            <td className="px-3">{servedCell(u)}</td>
+            {admin && <><td className="px-3 text-slate-400">{u.email || "—"}</td><td className="px-3 text-slate-400 whitespace-nowrap">{fmtT(u.created)}</td></>}
+            <td className="px-3">{u.enabled ? <span className="text-emerald-300 text-xs">启用</span> : <span className="text-slate-500 text-xs">已禁用</span>}</td>
+            {admin && <td className="px-3 text-right whitespace-nowrap space-x-1.5"><Btn small color="ghost" onClick={() => setPwFor(u)}>重置密码</Btn>{!me && <><Btn small color="ghost" onClick={() => toggle(u)}>{u.enabled ? "禁用" : "启用"}</Btn><Btn small color="ghost" onClick={() => remove(u)}>删除</Btn></>}</td>}
+          </tr>; })}
+          {users && users.length === 0 && <tr><td colSpan="7" className="text-center text-slate-500 py-8">{admin ? "暂无用户" : "暂无桌面用户，请联系管理员创建"}</td></tr>}</tbody></table>
+      </div>
+      {pwFor && <UserPasswordDialog user={pwFor} onClose={() => setPwFor(null)} />}
+      {assignFor && <AssignServersDialog user={assignFor} onClose={() => setAssignFor(null)} onDone={() => { setAssignFor(null); load(); }} />}
+      {projFor && <LeadProjectsDialog user={projFor} onClose={() => setProjFor(null)} onDone={() => { setProjFor(null); load(); }} />}
+    </div>
+  );
+}
+
+function LeadProjectsDialog({ user, onClose, onDone }) {
+  const [known, setKnown] = useState([]); const [sel, setSel] = useState(user.projects || []); const [extra, setExtra] = useState(""); const [busy, setBusy] = useState(false);
+  useEffect(() => { api("/api/instances").then(d => setKnown(d.summary.projects)).catch(() => {}); }, []);
+  const all = [...new Set([...known, ...sel])].sort();
+  const add = () => { const v = extra.trim(); if (v && !sel.includes(v)) setSel([...sel, v]); setExtra(""); };
+  const go = async () => { setBusy(true); try { const r = await put(`/api/users/${encodeURIComponent(user.username)}/projects`, { projects: sel }); ok(`${user.username} 负责项目：${r.projects.join("、") || "（无）"}，已生效`); onDone(); } catch (e) { fail(e.message); setBusy(false); } };
+  return <Modal title={`负责的项目 · ${user.username}`} onClose={onClose} footer={<><Btn onClick={onClose}>取消</Btn><Btn color="green" onClick={go} disabled={busy}>保存</Btn></>}>
+    <div className="text-xs text-slate-400 mb-3">项目对应服务器上的「项目」字段（EC2 标签 dcv:project）。负责人只能看到和管理这些项目下的服务器，新建服务器时也只能放进这些项目。</div>
+    <div className="flex flex-wrap gap-2 mb-3">{all.map(p => <label key={p} className={`text-sm px-2.5 py-1 rounded-lg border cursor-pointer ${sel.includes(p) ? "border-emerald-500 bg-emerald-500/10" : "border-slate-700"}`}>
+      <input type="checkbox" className="mr-1.5 align-middle" checked={sel.includes(p)} onChange={() => setSel(toggle(sel, p))} />{p}</label>)}
+      {!all.length && <span className="text-xs text-slate-500">还没有服务器设置过项目，可在下面直接新增</span>}</div>
+    <div className="flex gap-2"><Input value={extra} onChange={e => setExtra(e.target.value)} onKeyDown={e => e.key === "Enter" && add()} placeholder="新增项目名称" className="flex-1" /><Btn small onClick={add} disabled={!extra.trim()}>添加</Btn></div>
+  </Modal>;
+}
+
+function AssignServersDialog({ user, onClose, onDone }) {
+  const [servers, setServers] = useState(null); const [sel, setSel] = useState((user.instances || []).map(i => i.instance_id)); const [busy, setBusy] = useState(false);
+  useEffect(() => { api("/api/instances").then(d => setServers(d.instances)).catch(e => fail(e.message)); }, []);
+  const taken = (servers || []).filter(s => sel.includes(s.instance_id) && s.portal_user && s.portal_user !== user.username);
+  // 负责人只能看到自己项目的服务器；保存时只调整这些服务器，其他项目中分配给该用户的服务器不受影响
+  const go = async () => { setBusy(true); try { const r = await put(`/api/users/${encodeURIComponent(user.username)}/instances`, { instance_ids: sel }); ok(`已保存：新增 ${r.added} 台，收回 ${r.removed} 台`); onDone(); } catch (e) { fail(e.message); setBusy(false); } };
+  return <Modal title={`分配服务器 · ${user.username}`} width="max-w-2xl" onClose={onClose} footer={<><Btn onClick={onClose}>取消</Btn><Btn color="green" onClick={go} disabled={busy || !servers}>保存</Btn></>}>
+    <div className="space-y-3">
+      <div className="text-xs text-slate-400">该用户登录后只能看到这里勾选的服务器，并可自行开机、重启。一台服务器只能分配给一个用户。{!can("admin") && "这里只列出你负责项目中的服务器，其他项目中分配给该用户的服务器保持不变。"}</div>
+      {servers ? <ServerPicker servers={servers} value={sel} onChange={setSel} /> : <div className="text-slate-500 text-sm py-6 text-center">加载中…</div>}
+      {taken.length > 0 && <div className="text-xs text-amber-300">以下服务器当前分配给其他用户，保存后将改为 {user.username}：{taken.map(s => `${s.name || s.instance_id}（${s.portal_user}）`).join("、")}</div>}
+    </div>
+  </Modal>;
+}
+
+function UserPasswordDialog({ user, onClose }) {
+  const [pw, setPw] = useState(genPassword(14)); const [busy, setBusy] = useState(false);
+  const go = async () => { setBusy(true); try { await post(`/api/users/${encodeURIComponent(user.username)}/password`, { password: pw }); ok(`已重置 ${user.username} 的密码为：${pw}`); onClose(); } catch (e) { fail(e.message); setBusy(false); } };
+  return <Modal title={`重置平台登录密码 · ${user.username}`} onClose={onClose} footer={<><Btn onClick={onClose}>取消</Btn><Btn color="amber" onClick={go} disabled={busy || !pw}>确认重置</Btn></>}>
+    <Field label="新密码" hint="至少 12 位，含大写字母、小写字母、数字和符号"><div className="flex gap-2"><Input value={pw} onChange={e => setPw(e.target.value)} className="flex-1 font-mono" /><Btn small onClick={() => setPw(genPassword(14))}>重新生成</Btn><Btn small onClick={() => { navigator.clipboard.writeText(pw); ok("已复制"); }}>复制</Btn></div></Field>
+  </Modal>;
+}
+
+function MyPasswordDialog({ onClose }) {
+  const [a, setA] = useState(""); const [b, setB] = useState(""); const [c, setC] = useState(""); const [busy, setBusy] = useState(false);
+  const go = async () => { if (b !== c) { fail("两次输入的新密码不一致"); return; } setBusy(true); try { await post("/api/me/password", { old_password: a, new_password: b }); ok("密码已修改，下次登录请使用新密码"); onClose(); } catch (e) { fail(e.message); setBusy(false); } };
+  return <Modal title="修改我的登录密码" onClose={onClose} footer={<><Btn onClick={onClose}>取消</Btn><Btn color="amber" onClick={go} disabled={busy || !a || !b}>确认修改</Btn></>}>
+    <div className="space-y-3"><Field label="原密码"><Input type="password" value={a} onChange={e => setA(e.target.value)} className="w-full" /></Field>
+      <Field label="新密码" hint="至少 12 位，含大写字母、小写字母、数字和符号"><Input type="password" value={b} onChange={e => setB(e.target.value)} className="w-full" /></Field>
+      <Field label="确认新密码"><Input type="password" value={c} onChange={e => setC(e.target.value)} className="w-full" /></Field></div>
+  </Modal>;
+}
+
+// ============================================================
+// 登录与应用外壳
+// ============================================================
+function Login({ onOk }) {
+  const [u, setU] = useState(""); const [p, setP] = useState(""); const [err, setErr] = useState(""); const [busy, setBusy] = useState(false);
+  const [chal, setChal] = useState(null); const [n1, setN1] = useState(""); const [n2, setN2] = useState("");
+  const done = (d) => { TOKEN = d.token; ME = { username: d.username, role: d.role }; localStorage.setItem("dcv_token", TOKEN); localStorage.setItem("dcv_me", JSON.stringify(ME)); onOk(); };
+  const postJson = async (path, body) => { const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const d = await r.json(); if (!r.ok) throw new Error(d.detail || "操作失败"); return d; };
+  const go = async (e) => {
+    e.preventDefault(); setBusy(true); setErr("");
+    try { const d = await postJson("/api/login", { username: u, password: p }); if (d.challenge === "NEW_PASSWORD_REQUIRED") setChal(d); else done(d); }
+    catch (e2) { setErr(e2.message); } finally { setBusy(false); }
+  };
+  const setNew = async (e) => {
+    e.preventDefault(); setErr("");
+    if (n1 !== n2) { setErr("两次输入的新密码不一致"); return; }
+    if (n1 === p) { setErr("新密码不能与临时密码相同"); return; }
+    setBusy(true);
+    try { done(await postJson("/api/login/new-password", { username: chal.username, session: chal.session, new_password: n1 })); }
+    catch (e2) { setErr(e2.message); } finally { setBusy(false); }
+  };
+  return <div className="min-h-screen flex items-center justify-center">
+    {!chal ? <form onSubmit={go} className="bg-slate-900 border border-slate-700 rounded-2xl p-8 w-96 space-y-3">
+      <div><h1 className="text-xl font-bold">DCV 企业管理平台</h1><p className="text-slate-400 text-sm mt-1">统一管理 GPU 云桌面服务器</p></div>
+      <Input autoFocus placeholder="用户名" value={u} onChange={e => setU(e.target.value)} className="w-full" />
+      <Input type="password" placeholder="密码" value={p} onChange={e => setP(e.target.value)} className="w-full" />
+      {err && <div className="text-rose-400 text-sm">{err}</div>}
+      <button type="submit" disabled={busy} className="w-full bg-sky-600 hover:bg-sky-500 rounded-lg py-2 font-medium disabled:opacity-50">{busy ? "登录中…" : "登录"}</button>
+    </form> : <form onSubmit={setNew} className="bg-slate-900 border border-slate-700 rounded-2xl p-8 w-96 space-y-3">
+      <div><h1 className="text-xl font-bold">设置新密码</h1><p className="text-slate-400 text-sm mt-1">首次登录需要把临时密码改为你自己的密码。至少 12 位，包含大小写字母、数字和符号。</p></div>
+      <Input autoFocus type="password" placeholder="新密码" value={n1} onChange={e => setN1(e.target.value)} className="w-full" />
+      <Input type="password" placeholder="再次输入新密码" value={n2} onChange={e => setN2(e.target.value)} className="w-full" />
+      {err && <div className="text-rose-400 text-sm">{err}</div>}
+      <button type="submit" disabled={busy || !n1} className="w-full bg-sky-600 hover:bg-sky-500 rounded-lg py-2 font-medium disabled:opacity-50">{busy ? "提交中…" : "设置并登录"}</button>
+      <button type="button" className="w-full text-xs text-slate-400 hover:text-white" onClick={() => { setChal(null); setErr(""); setP(""); }}>返回登录</button>
+    </form>}
+  </div>;
+}
+
+const NAV = [["servers", "服务器", "lead"], ["templates", "权限模板", "lead"], ["jobs", "任务中心", "lead"], ["images", "快照与镜像", "lead"], ["audit", "操作审计", "lead"], ["users", "用户与角色", "lead"], ["settings", "系统设置", "admin"]];
+
+function Shell() {
+  const [page, setPage] = useState(() => (NAV.find(n => n[0] === location.hash.slice(1)) || NAV[0])[0]);
+  const [data, setData] = useState(null); const [features, setFeatures] = useState(null); const [templates, setTemplates] = useState([]); const [cfg, setCfg] = useState(null);
+  const [, setPriceTs] = useState(0);
+  const [drawer, setDrawer] = useState(null); const [runningJobs, setRunningJobs] = useState(0); const [openJob, setOpenJob] = useState(null); const [pw, setPw] = useState(false); const [, setMe] = useState(ME);
+  const prevRunning = useRef(0);
+  useEffect(() => { location.hash = page; }, [page]);
+  const load = useCallback(async () => { try { setData(await api("/api/instances")); } catch (e) { fail(e.message); } }, []);
+  const hardReload = async () => { await post("/api/instances/refresh").catch(() => {}); await load(); };
+  const loadTpl = useCallback(() => api("/api/templates").then(d => setTemplates(d.templates)).catch(e => fail(e.message)), []);
+  useEffect(() => {
+    api("/api/me").then(m => { ME = m; localStorage.setItem("dcv_me", JSON.stringify(m)); setMe(m); }).catch(() => {});
+    api("/api/features").then(setFeatures).catch(e => fail(e.message)); api("/api/config").then(c => { CFG = c; setCfg(c); }).catch(() => {});
+    const loadPrices = () => api("/api/prices").then(d => { PRICES = d.prices || {}; setPriceTs(d.fetched_at || Date.now()); }).catch(() => {});
+    loadPrices(); setTimeout(loadPrices, 8000);
+    loadTpl(); load();
+  }, []);
+  useEffect(() => { const t = setInterval(() => { if (!document.hidden) load(); }, 15000); return () => clearInterval(t); }, [load]);
+  useEffect(() => {
+    const poll = () => api("/api/jobs?limit=30").then(d => { const n = d.jobs.filter(j => j.status === "running").length; if (prevRunning.current > n) load(); prevRunning.current = n; setRunningJobs(n); }).catch(() => {});
+    poll(); const t = setInterval(poll, 4000); return () => clearInterval(t);
+  }, [load]);
+  const servers = data ? data.instances : [];
+  const drawerInst = drawer && servers.find(i => i.instance_id === drawer);
+  const title = (NAV.find(n => n[0] === page) || [])[1];
+  if (!features) return <div className="min-h-screen flex items-center justify-center text-slate-500">加载中…</div>;
+  return (
+    <div className="flex min-h-screen">
+      <aside className="w-52 shrink-0 bg-slate-950 border-r border-slate-800 flex flex-col">
+        <div className="px-4 py-4 border-b border-slate-800"><div className="font-bold">DCV 管理平台</div><div className="text-[10px] text-slate-500">精简版</div><div className="text-[11px] text-slate-500 mt-0.5">{cfg ? `${cfg.regions && cfg.regions.length > 1 ? `${cfg.regions.length} 个区域` : cfg.region} · ${servers.length} 台` : ""}</div></div>
+        <nav className="flex-1 py-2">{NAV.filter(n => can(n[2])).map(([k, z]) => <button key={k} onClick={() => setPage(k)} className={`w-full flex items-center justify-between px-4 py-2 text-sm ${page === k ? "bg-slate-800 text-white border-l-2 border-sky-500" : "text-slate-400 hover:text-slate-200 hover:bg-slate-900 border-l-2 border-transparent"}`}>
+          <span>{z}</span>
+          {k === "jobs" && runningJobs > 0 && <span className="text-[10px] bg-sky-600 rounded-full px-1.5">{runningJobs}</span>}
+          {k === "servers" && data && data.summary.critical > 0 && <span className="text-[10px] bg-rose-600 rounded-full px-1.5">{data.summary.critical}</span>}
+          {k === "templates" && data && data.summary.outdated > 0 && <span className="text-[10px] bg-amber-600 rounded-full px-1.5">{data.summary.outdated}</span>}
+        </button>)}</nav>
+        <div className="p-3 border-t border-slate-800 text-sm">
+          <div className="truncate">{ME && ME.username}</div><div className="text-[11px] text-slate-500">{ME && ROLE_ZH[ME.role]}</div>
+          <div className="flex gap-3 mt-2 text-xs">{cfg && cfg.cognito && <button className="text-slate-400 hover:text-white" onClick={() => setPw(true)}>修改密码</button>}<button className="text-slate-400 hover:text-white" onClick={logout}>退出</button></div>
+        </div>
+      </aside>
+      <main className="flex-1 min-w-0">
+        <div className="flex items-center justify-between px-6 py-3.5 border-b border-slate-800">
+          <h1 className="text-lg font-semibold">{title}</h1>
+          <div className="flex items-center gap-2">
+            {runningJobs > 0 && <button className="text-xs text-sky-300 hover:underline" onClick={() => setPage("jobs")}>{runningJobs} 个任务执行中</button>}
+            <Btn small color="ghost" onClick={() => { hardReload(); loadTpl(); }}>刷新</Btn>
+          </div>
+        </div>
+        <div className="p-6">
+          {ME && ME.role === "lead" && !(ME.projects || []).length && <div className="mb-4 bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-2.5 text-sm text-amber-200">你还没有负责的项目，因此看不到任何服务器。请联系管理员在「用户与角色」中为你设置项目。</div>}
+          {cfg && !cfg.setup_saved && can("admin") && page !== "settings" && <div className="mb-4 flex items-center justify-between bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-2.5 text-sm text-amber-200">
+            <span>平台尚未完成初始化设置，当前使用默认配置。建议在「系统设置」中确认区域、网络、安全组与权限。</span><Btn small color="amber" onClick={() => setPage("settings")}>去设置</Btn></div>}
+          {page === "servers" && <ServersPage data={data} reload={load} features={features} templates={templates} openServer={setDrawer} />}
+          {page === "templates" && <TemplatesPage templates={templates} features={features} servers={servers} reloadTpl={loadTpl} reload={load} />}
+          {page === "jobs" && <JobsPage reload={load} openJob={openJob} setOpenJob={setOpenJob} />}
+          {page === "images" && <ImagesPage servers={servers} templates={templates} summary={data && data.summary} reload={load} />}
+          {page === "audit" && <AuditPage />}
+          {page === "users" && <UsersPage />}
+          {page === "settings" && can("admin") && <SettingsPage servers={servers} />}
+        </div>
+      </main>
+      {drawerInst && <ServerDrawer inst={drawerInst} features={features} templates={templates} reload={load} summary={data.summary} onClose={() => setDrawer(null)} />}
+      {pw && <MyPasswordDialog onClose={() => setPw(false)} />}
+    </div>
+  );
+}
+
+// ============================================================
+// 系统设置与初始化向导
+// ============================================================
+const CHK = { ok: ["正常", "text-emerald-300", "●"], warn: ["注意", "text-amber-300", "●"], error: ["异常", "text-rose-300", "●"], pending: ["待创建", "text-sky-300", "○"] };
+
+function CheckList({ checks }) {
+  return <div className="divide-y divide-slate-800">{checks.map(x => <div key={x.key} className="flex gap-3 py-2 text-sm">
+    <span className={`w-16 shrink-0 ${CHK[x.status][1]}`}>{CHK[x.status][2]} {CHK[x.status][0]}</span>
+    <span className="w-36 shrink-0 text-slate-300">{x.title}</span><span className="text-slate-400 text-xs leading-5">{x.detail}</span></div>)}</div>;
+}
+
+function SettingsPage({ servers = [] }) {
+  const [d, setD] = useState(null); const [wiz, setWiz] = useState(null); const [busy, setBusy] = useState(false);
+  const load = useCallback(async () => { setBusy(true); try { setD(await api("/api/setup/status")); } catch (e) { fail(e.message); } finally { setBusy(false); } }, []);
+  useEffect(() => { load(); }, [load]);
+  const restartThenReload = () => { ok("设置已保存，平台正在重启…"); setTimeout(async function again() { try { await api("/api/config"); setTimeout(() => location.reload(), 500); } catch { setTimeout(again, 1500); } }, 4000); };
+  const remove = async (r) => {
+    const n = r.servers;
+    if (!await Confirm.ask({ title: "移除管理区域", danger: true, okText: "移除", typeToConfirm: r.region,
+      message: `从平台移除 ${regionName(r.region)}？\n\n· 只修改平台设置，不删除该区域的任何 AWS 资源\n· 该区域 ${n} 台服务器和快照不再在平台中显示\n· 以后可以随时重新添加` })) return;
+    try { await post("/api/setup/regions/remove", { region: r.region }); restartThenReload(); } catch (e) { fail(e.message); }
+  };
+  const setHome = async (r) => {
+    if (!await Confirm.ask({ title: "设为主区域", okText: "确认", message: `把 ${regionName(r)} 设为主区域？\n\n主区域是平台默认显示的区域。不影响其他区域的服务器。` })) return;
+    try { await post("/api/setup/regions/home", { region: r }); restartThenReload(); } catch (e) { fail(e.message); }
+  };
+  if (!d) return <div className="text-slate-500 text-center py-16">正在检查各区域配置…</div>;
+  const g = d.global; const all = d.regions.flatMap(r => r.checks); const bad = all.filter(x => x.status === "error").length; const warnN = all.filter(x => x.status === "warn").length;
+  return <div className="space-y-4 max-w-6xl">
+    <div className="flex items-start justify-between gap-4">
+      <div className="text-sm text-slate-400">平台管理的 AWS 区域，以及每个区域的网络、安全组、密钥和运行历史记录。实例角色、机型和策略对所有区域生效。修改后平台自动重启。
+        <div className="text-xs text-slate-500 mt-1">当前身份：{d.identity.arn}（账号 {d.identity.account}）</div></div>
+      <div className="flex gap-2 shrink-0"><Btn small color="ghost" onClick={load} disabled={busy}>{busy ? "检查中…" : "重新检查"}</Btn>
+        <Btn color="blue" onClick={() => setWiz({ mode: "add" })}>新增区域</Btn></div>
+    </div>
+    <div className={`rounded-xl border px-4 py-3 text-sm ${bad ? "bg-rose-500/10 border-rose-500/40 text-rose-200" : warnN ? "bg-amber-500/10 border-amber-500/30 text-amber-200" : "bg-emerald-500/10 border-emerald-500/30 text-emerald-200"}`}>
+      管理 {d.regions.length} 个区域。{bad ? `${bad} 项异常，需要处理后相关功能才能正常使用。` : warnN ? `配置可用，有 ${warnN} 项建议优化。` : "全部检查通过。"}
+      {!g.saved && " 当前为默认配置（环境变量），尚未在控制台保存。"}{g.saved_at && <span className="text-xs opacity-70 ml-2">上次保存：{fmtT(g.saved_at)} · {g.saved_by}</span>}</div>
+    <div className="bg-slate-900 border border-slate-700 rounded-xl p-4"><div className="text-xs font-medium text-slate-400 mb-1">全局设置（所有区域）</div>
+      <div className="grid grid-cols-2 gap-x-6">
+        <div><KV k="主区域" v={regionName(d.home_region)} /><KV k="实例配置文件 / 角色" v={`${g.instance_profile} / ${g.instance_role}`} /><KV k="允许的机型" v={g.allowed_types.join("、")} /></div>
+        <div><KV k="系统盘" v={`${g.volume_gb} GB`} /><KV k="巡检间隔 / 闲置阈值" v={`${g.inspect_interval_min} 分钟 / ${g.idle_hours} 小时`} /></div>
+      </div></div>
+    {d.regions.map(r => { const p = r.plan; const e = r.checks.filter(x => x.status === "error").length; const w = r.checks.filter(x => x.status === "warn").length; const home = r.region === d.home_region;
+      return <div key={r.region} className="bg-slate-900 border border-slate-700 rounded-xl">
+        <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800">
+          <div className="flex items-center gap-2"><span className="font-semibold">{regionName(r.region)}</span>{home && <span className="text-[10px] bg-sky-600 rounded px-1.5 py-0.5">主区域</span>}
+            <span className={`text-xs ${e ? "text-rose-300" : w ? "text-amber-300" : "text-emerald-300"}`}>{e ? `${e} 项异常` : w ? `${w} 项建议` : "正常"}</span></div>
+          <div className="flex gap-2">{!home && <Btn small color="ghost" onClick={() => setHome(r.region)}>设为主区域</Btn>}
+            <Btn small onClick={() => setWiz({ mode: "edit", region: r.region, plan: p })}>修改</Btn>
+            {d.regions.length > 1 && <Btn small color="ghost" onClick={() => remove({ ...r, servers: servers.filter(x => x.region === r.region).length })}>移除</Btn>}</div>
+        </div>
+        <div className="grid grid-cols-2 gap-4 p-4">
+          <div><KV k="VPC" v={p.vpc_id || "—"} mono /><KV k="子网" v={(p.subnet_ids || []).join(", ") || "—"} mono /><KV k="安全组" v={p.security_group_id || "—"} mono /><KV k="密钥对" v={p.key_name || "—"} /></div>
+          <div><CheckList checks={r.checks} /></div>
+        </div>
+      </div>; })}
+    {wiz && <SetupWizard mode={wiz.mode} current={{ ...g, ...(wiz.plan || { region: "", vpc_id: "", subnet_ids: [], security_group_id: "", key_name: "" }) }}
+      managed={d.regions.map(r => r.region)} home={d.home_region} onClose={() => setWiz(null)} />}
+  </div>;
+}
+
+const ALL_TYPES = () => (CFG && CFG.supported_types) || ["g6f.xlarge", "g6f.2xlarge"];
+
+// 向导中的通用小组件（定义在组件外，避免输入时重新挂载导致失去焦点）
+const Mode = ({ value, onChange, items }) => <div className="flex gap-2 mb-3">{items.map(([v, l]) => <button key={v} onClick={() => onChange(v)} className={`px-3 py-1.5 rounded-lg border text-sm ${value === v ? "border-sky-500 bg-sky-500/10 text-white" : "border-slate-700 text-slate-300"}`}>{l}</button>)}</div>;
+const L = ({ t, children, hint }) => <label className="block mb-3"><div className="text-xs text-slate-400 mb-1">{t}</div>{children}{hint && <div className="text-[11px] text-slate-500 mt-1">{hint}</div>}</label>;
+const toggle = (arr, v) => arr.includes(v) ? arr.filter(x => x !== v) : [...arr, v];
+
+function SetupWizard({ current, onClose, mode = "edit", managed = [], home }) {
+  const adding = mode === "add";
+  const steps = ["区域", "网络", "安全组", "主机权限", "机型与策略", "确认并执行"];
+  const [step, setStep] = useState(0);
+  const [region, setRegion] = useState(current.region || ""); const [regions, setRegions] = useState(null); const [makeHome, setMakeHome] = useState(false);
+  const [net, setNet] = useState({ mode: "existing", vpc_id: current.vpc_id || "", subnet_ids: current.subnet_ids || [], cidr: "10.80.0.0/16", name: "dcv-vpc", azs: [] });
+  const [netInfo, setNetInfo] = useState(null); const [vpcInfo, setVpcInfo] = useState(null);
+  const [sg, setSg] = useState({ mode: current.security_group_id ? "existing" : "create", id: current.security_group_id, name: "dcv-servers", cidrs: "0.0.0.0/0",
+    rdp: false, rdpCidrs: "", egress: "minimal" });
+  const [acc, setAcc] = useState({ profile_mode: current.instance_profile ? "existing" : "create", profile: current.instance_profile, role_name: "dcv-instance-role", key_name: current.key_name });
+  const [accInfo, setAccInfo] = useState(null); const [newKey, setNewKey] = useState("dcv-key");
+  const [types, setTypes] = useState(current.allowed_types);
+  const [opt, setOpt] = useState({ inspect_interval_min: current.inspect_interval_min, idle_hours: current.idle_hours, volume_gb: current.volume_gb, deploy: true });
+  const [pre, setPre] = useState(null); const [task, setTask] = useState(null); const [busy, setBusy] = useState(false);
+  const changedRegion = false;
+
+  useEffect(() => { api("/api/setup/regions").then(d => setRegions(d.regions)).catch(e => fail(e.message)); }, []);
+  const [, setPriceTick] = useState(0);
+  useEffect(() => { if (!region || PRICES[region]) return;  // 新增区域时单独查询该区域单价
+    api(`/api/prices?region=${encodeURIComponent(region)}`).then(d => { PRICES = { ...PRICES, ...(d.prices || {}) }; setPriceTick(x => x + 1); }).catch(() => {}); }, [region]);
+  useEffect(() => { if (!region) return; setNetInfo(null); setAccInfo(null);
+    api(`/api/setup/network?region=${region}`).then(d => { setNetInfo(d); if (region !== current.region) setNet(n => ({ ...n, vpc_id: "", subnet_ids: [] }));
+      setNet(n => ({ ...n, azs: d.zones.filter(z => z.types.some(t => t.startsWith("g6f"))).map(z => z.az) }));
+      if (adding) { const def = d.vpcs.find(v => v.default); setNet(n => ({ ...n, vpc_id: def ? def.id : "", subnet_ids: [], mode: d.vpcs.length ? "existing" : "create" })); setSg(x => ({ ...x, id: "" })); setAcc(x => ({ ...x, key_name: "" })); } }).catch(e => fail(e.message));
+    api(`/api/setup/access?region=${region}`).then(setAccInfo).catch(e => fail(e.message)); }, [region]);
+  useEffect(() => { setVpcInfo(null); if (net.mode === "existing" && net.vpc_id) api(`/api/setup/network?region=${region}&vpc_id=${net.vpc_id}`).then(setVpcInfo).catch(e => fail(e.message)); }, [region, net.vpc_id, net.mode]);
+  // 新建 VPC 时只能新建安全组；切回已有 VPC 时恢复为选择已有安全组
+  useEffect(() => { setSg(x => ({ ...x, mode: net.mode === "create" ? "create" : (x.id ? "existing" : x.mode) })); }, [net.mode]);
+  useEffect(() => { if (vpcInfo && sg.id && !vpcInfo.security_groups.some(g => g.id === sg.id)) setSg(x => ({ ...x, id: "" })); }, [vpcInfo]);
+
+  const offered = useMemo(() => { const r = regions && regions.find(x => x.region === region); return r ? r.types : {}; }, [regions, region]);
+  const plan = () => ({ region, network: net.mode === "create" ? { mode: "create", cidr: net.cidr, name: net.name, azs: net.azs } : { mode: "existing", vpc_id: net.vpc_id, subnet_ids: net.subnet_ids },
+    security_group: sg.mode === "create" ? { mode: "create", name: sg.name, cidrs: sg.cidrs.split(/[\s,，]+/).filter(Boolean), egress: sg.egress,
+      rdp_cidrs: sg.rdp ? sg.rdpCidrs.split(/[\s,，]+/).filter(Boolean) : [] } : { mode: "existing", id: sg.id },
+    access: acc.profile_mode === "create" ? { profile_mode: "create", role_name: acc.role_name, key_name: acc.key_name } : { profile_mode: "existing", profile: acc.profile, key_name: acc.key_name },
+    allowed_types: types, inspect_interval_min: Number(opt.inspect_interval_min), idle_hours: Number(opt.idle_hours), volume_gb: Number(opt.volume_gb), deploy: opt.deploy,
+    home_region: makeHome ? region : null });
+  const stepOk = [!!region && (!adding || !managed.includes(region)), net.mode === "create" ? (net.azs.length > 0 && !!net.cidr) : (!!net.vpc_id && net.subnet_ids.length > 0),
+    sg.mode === "create" ? (!!sg.cidrs.trim() && (!sg.rdp || !!sg.rdpCidrs.trim())) : !!sg.id, (acc.profile_mode === "create" || !!acc.profile) && !!acc.key_name, types.length > 0, true];
+  const goNext = async () => { if (step === 4) { setPre(null); setStep(5); try { setPre(await post("/api/setup/check", plan())); } catch (e) { fail(e.message); } } else setStep(step + 1); };
+  const makeKey = async () => {
+    try { const r = await post("/api/setup/key", { region, name: newKey });
+      const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([r.private_key], { type: "application/x-pem-file" })); a.download = `${r.name}.pem`; a.click();
+      ok(`密钥对 ${r.name} 已创建，私钥已下载（平台不保存，请妥善保管）`); setAcc(x => ({ ...x, key_name: r.name }));
+      setAccInfo(await api(`/api/setup/access?region=${region}`)); } catch (e) { fail(e.message); }
+  };
+  const run = async () => {
+    const msg = `${adding ? "新增管理区域" : "更新区域"} ${regionName(region)}：\n· 网络：${net.mode === "create" ? `新建 VPC ${net.cidr}（${net.azs.length} 个可用区的公有子网）` : `使用 ${net.vpc_id}`}\n· 安全组：${sg.mode === "create" ? "新建，仅放行 DCV 端口" : `使用 ${sg.id}`}\n· 实例角色：${acc.profile_mode === "create" ? `新建 ${acc.role_name}` : acc.profile}\n${opt.deploy ? "· 部署/更新运行历史记录（EventBridge → CloudWatch Logs）\n" : ""}· 保存设置后平台自动重启（约 5 秒）` + `\n\n其他已管理区域（${managed.filter(r => r !== region).map(regionShort).join("、") || "无"}）不受影响。机型与策略为全局设置，对所有区域生效。`;
+    if (!await Confirm.ask({ title: adding ? "新增区域" : "更新区域设置", message: msg, okText: "开始执行" })) return;
+    setBusy(true);
+    try { const r = await post("/api/setup/apply", plan()); poll(r.task_id); } catch (e) { fail(e.message); setBusy(false); }
+  };
+  const poll = (id) => { const tick = async () => { try { const t = await api(`/api/setup/tasks/${id}`); setTask(t);
+      if (t.status === "running") setTimeout(tick, 1500); else if (t.status === "success") waitRestart(); else setBusy(false); } catch (e) { setTimeout(tick, 2000); } }; tick(); };
+  const waitRestart = () => { setTimeout(async function again() { try { await api("/api/config"); ok("设置已生效"); setTimeout(() => location.reload(), 800); } catch { setTimeout(again, 1500); } }, 4000); };
+
+
+  return <Modal title={`${adding ? "新增区域" : `区域设置 · ${regionShort(region)}`} · ${steps[step]}`} onClose={busy ? () => {} : onClose} width="max-w-4xl" footer={task ? <Btn onClick={onClose} disabled={busy}>关闭</Btn> : <>
+      <span className="mr-auto text-xs text-slate-500">第 {step + 1} / {steps.length} 步</span>
+      <Btn onClick={() => step ? setStep(step - 1) : onClose()}>{step ? "上一步" : "取消"}</Btn>
+      {step < 5 ? <Btn color="blue" onClick={goNext} disabled={!stepOk[step]}>下一步</Btn> : <Btn color="green" onClick={run} disabled={busy || !pre || pre.errors.length > 0}>执行</Btn>}</>}>
+    <div className="flex gap-1 mb-4">{steps.map((x, i) => <div key={x} className={`flex-1 text-center text-[11px] py-1 rounded ${i === step ? "bg-sky-600 text-white" : i < step ? "bg-slate-700 text-slate-200" : "bg-slate-800 text-slate-500"}`}>{i + 1}. {x}</div>)}</div>
+
+    {step === 0 && <div>
+      <div className="text-sm text-slate-400 mb-3">{adding ? "选择要新增管理的区域。建议选离用户最近、且至少两个可用区提供 g6f 的区域。已管理的区域不可再选。" : `正在修改 ${regionName(region)} 的设置。要管理其他区域请使用「新增区域」。`}</div>
+      {!regions ? <div className="text-slate-500 text-sm py-6 text-center">正在查询各区域的 GPU 机型…</div> :
+        <div className="grid grid-cols-3 gap-2 max-h-96 overflow-auto scrollbar pr-1">{regions.map(r => { const g6f = (r.types["g6f.xlarge"] || []).length; const g4 = (r.types["g4dn.xlarge"] || []).length;
+          const locked = adding ? r.managed : r.region !== region;
+          return <button key={r.region} disabled={locked} onClick={() => setRegion(r.region)} className={`text-left rounded-lg border p-2.5 ${region === r.region ? "border-sky-500 bg-sky-500/10" : "border-slate-700 hover:border-slate-500"} ${locked ? "opacity-40 cursor-not-allowed" : ""}`}>
+            <div className="text-sm font-medium">{regionShort(r.region)} <span className="text-[11px] text-slate-500 font-normal">{r.region}</span>{r.managed && <span className="text-[10px] text-sky-300 ml-1.5">{r.current ? "主区域" : "已管理"}</span>}</div>
+            <div className={`text-[11px] mt-0.5 ${g6f ? "text-emerald-300" : "text-slate-500"}`}>{r.error ? "无法查询（可能未启用）" : g6f ? `g6f：${g6f} 个可用区` : "不提供 g6f"}{g4 ? ` · g4dn：${g4}` : ""}</div></button>; })}</div>}
+      {region && region !== home && <label className="flex items-center gap-2 text-sm mt-3"><input type="checkbox" checked={makeHome} onChange={e => setMakeHome(e.target.checked)} />设为主区域（平台默认显示的区域）</label>}
+    </div>}
+
+    {step === 1 && <div>
+      <Mode value={net.mode} onChange={v => setNet({ ...net, mode: v })} items={[["existing", "使用已有 VPC"], ["create", "新建 VPC"]]} />
+      {!netInfo ? <div className="text-slate-500 text-sm">加载中…</div> : net.mode === "existing" ? <>
+        <L t="VPC"><Select className="w-full" value={net.vpc_id} onChange={e => setNet({ ...net, vpc_id: e.target.value, subnet_ids: [] })}><option value="">请选择</option>
+          {netInfo.vpcs.map(v => <option key={v.id} value={v.id}>{v.name || "(无名称)"} · {v.id} · {v.cidr}{v.default ? " · 默认 VPC" : ""}</option>)}</Select></L>
+        {net.vpc_id && <><div className="text-xs text-slate-400 mb-1">子网（每个可用区选一个；只能选公有子网，服务器需要公网访问 SSM 和用户连接）</div>
+          {!vpcInfo ? <div className="text-slate-500 text-sm">加载中…</div> : <table className="w-full text-sm"><thead className="text-[11px] text-slate-500"><tr><th></th><th className="text-left py-1">子网</th><th className="text-left">可用区</th><th className="text-left">网段</th><th className="text-left">剩余 IP</th><th className="text-left">类型</th><th className="text-left">提供的机型</th></tr></thead>
+            <tbody>{vpcInfo.subnets.map(x => { const on = net.subnet_ids.includes(x.id); const dupAz = !on && net.subnet_ids.some(id => (vpcInfo.subnets.find(y => y.id === id) || {}).az === x.az);
+              return <tr key={x.id} className={`border-t border-slate-800 ${!x.public ? "opacity-50" : ""}`}>
+                <td className="py-1.5 pr-2"><input type="checkbox" disabled={!x.public || dupAz} checked={on} onChange={() => setNet({ ...net, subnet_ids: toggle(net.subnet_ids, x.id) })} /></td>
+                <td><div className="font-mono text-xs">{x.id}</div><div className="text-[11px] text-slate-500">{x.name}</div></td><td>{x.az}</td><td className="text-xs">{x.cidr}</td><td>{x.free_ips}</td>
+                <td className={x.public ? "text-emerald-300" : "text-slate-500"}>{x.public ? "公有" : "私有"}</td>
+                <td className="text-[11px]">{x.types.filter(t => t.startsWith("g6f")).length ? <span className="text-emerald-300">g6f</span> : <span className="text-slate-500">无 g6f</span>}{x.types.filter(t => !t.startsWith("g6f")).length > 0 && <span className="text-slate-400"> · {x.types.filter(t => !t.startsWith("g6f")).join("、")}</span>}</td></tr>; })}</tbody></table>}</>}
+      </> : <>
+        <div className="grid grid-cols-2 gap-3"><L t="名称"><Input className="w-full" value={net.name} onChange={e => setNet({ ...net, name: e.target.value })} /></L>
+          <L t="VPC 网段" hint="不要与公司内网或其他 VPC 重叠（以后若需打通专线/VPN）"><Input className="w-full" value={net.cidr} onChange={e => setNet({ ...net, cidr: e.target.value })} /></L></div>
+        <div className="text-xs text-slate-400 mb-1.5">可用区（每个可用区创建一个公有子网、共用一个互联网网关）</div>
+        <div className="flex flex-wrap gap-2">{netInfo.zones.map(z => <label key={z.az} className={`px-3 py-2 rounded-lg border text-sm cursor-pointer ${net.azs.includes(z.az) ? "border-sky-500 bg-sky-500/10" : "border-slate-700"}`}>
+          <input type="checkbox" className="mr-2" checked={net.azs.includes(z.az)} onChange={() => setNet({ ...net, azs: toggle(net.azs, z.az) })} />{z.az}
+          <div className={`text-[11px] ${z.types.some(t => t.startsWith("g6f")) ? "text-emerald-300" : "text-slate-500"}`}>{z.types.length ? z.types.join("、") : "不提供所选机型"}</div></label>)}</div>
+      </>}
+    </div>}
+
+    {step === 2 && <div>
+      <Mode value={sg.mode} onChange={v => setSg({ ...sg, mode: v })} items={net.mode === "create" ? [["create", "新建安全组"]] : [["existing", "使用已有安全组"], ["create", "新建安全组"]]} />
+      {sg.mode === "existing" ? (!vpcInfo ? <div className="text-slate-500 text-sm">加载中…</div> :
+        <div className="space-y-1.5 max-h-80 overflow-auto scrollbar">{vpcInfo.security_groups.map(g => <label key={g.id} className={`flex items-start gap-2 px-3 py-2 rounded-lg border cursor-pointer ${sg.id === g.id ? "border-sky-500 bg-sky-500/10" : "border-slate-700"}`}>
+          <input type="radio" className="mt-1" checked={sg.id === g.id} onChange={() => setSg({ ...sg, id: g.id })} />
+          <div className="text-sm"><span className="font-medium">{g.name}</span> <span className="font-mono text-xs text-slate-500">{g.id}</span>
+            <div className={`text-[11px] ${g.dcv_tcp.length ? (g.open_world ? "text-amber-300" : "text-emerald-300") : "text-rose-300"}`}>{g.dcv_tcp.length ? `DCV ${CFG ? CFG.dcv_port : 8443}/TCP 来源：${g.dcv_tcp.join(", ")}${g.dcv_udp.length ? "；UDP 已放行" : "；UDP 未放行"}${g.open_world ? "（对全互联网开放）" : ""}` : "未放行 DCV 端口，不能使用"}</div></div></label>)}</div>) : <>
+        <L t="名称"><Input className="w-64" value={sg.name} onChange={e => setSg({ ...sg, name: e.target.value })} /></L>
+        <L t="允许连接 DCV 的来源网段（每行或逗号分隔）" hint="建议填写公司办公网出口 IP（例如 203.0.113.10/32）。">
+          <textarea className="w-full h-16 bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-sm font-mono outline-none focus:border-sky-500" value={sg.cidrs} onChange={e => setSg({ ...sg, cidrs: e.target.value })} /></L>
+        {/0\.0\.0\.0\/0/.test(sg.cidrs) && <div className="text-xs text-amber-300 -mt-2 mb-3">0.0.0.0/0 表示任何人都能访问 DCV 登录页（仍需 Windows 账号密码），企业环境建议限制来源。</div>}
+        <label className="flex items-center gap-2 text-sm mb-2"><input type="checkbox" checked={sg.rdp} onChange={e => setSg({ ...sg, rdp: e.target.checked })} />开放 RDP 3389（仅维护时使用，日常运维通过 SSM，默认不开放）</label>
+        {sg.rdp && <L t="RDP 来源网段（不能为 0.0.0.0/0）"><Input className="w-full font-mono" placeholder="例如 203.0.113.10/32" value={sg.rdpCidrs} onChange={e => setSg({ ...sg, rdpCidrs: e.target.value })} /></L>}
+        <div className="text-xs text-slate-400 mt-3 mb-1.5">出站规则</div>
+        <div className="flex gap-2 mb-3">{[["minimal", "按平台功能最小放行（推荐）"], ["all", "放行全部出站"]].map(([v, l]) => <button key={v} onClick={() => setSg({ ...sg, egress: v })}
+          className={`px-3 py-1.5 rounded-lg border text-sm ${sg.egress === v ? "border-sky-500 bg-sky-500/10 text-white" : "border-slate-700 text-slate-300"}`}>{l}</button>)}</div>
+        {sg.egress === "all" && <div className="text-xs text-slate-500 mb-2">服务器上的业务软件需要访问其他端口（例如许可证服务器、数据库）时选择此项。</div>}
+        <div className="text-xs text-slate-400 mb-1">将要创建的规则</div>
+        <table className="w-full text-xs border border-slate-700 rounded-lg overflow-hidden"><thead className="bg-slate-800/60 text-slate-400"><tr><th className="text-left px-2 py-1.5">方向</th><th className="text-left px-2">协议 / 端口</th><th className="text-left px-2">来源 / 目标</th><th className="text-left px-2">用途</th></tr></thead>
+          <tbody>
+            {[["tcp", "DCV 连接（TCP）"], ["udp", "DCV 连接（QUIC / UDP，画面更流畅）"]].map(([pr, u]) => <tr key={pr} className="border-t border-slate-800"><td className="px-2 py-1.5">入站</td><td className="px-2 font-mono">{pr.toUpperCase()} {CFG ? CFG.dcv_port : 8443}</td><td className="px-2 font-mono">{sg.cidrs.split(/[\s,，]+/).filter(Boolean).join(", ") || "—"}</td><td className="px-2 text-slate-400">{u}</td></tr>)}
+            {sg.rdp && <tr className="border-t border-slate-800"><td className="px-2 py-1.5">入站</td><td className="px-2 font-mono">TCP 3389</td><td className="px-2 font-mono">{sg.rdpCidrs || "—"}</td><td className="px-2 text-slate-400">RDP 维护</td></tr>}
+            {sg.egress === "minimal" ? ((netInfo && netInfo.sg_template) ? netInfo.sg_template.egress_minimal : []).map(r => <tr key={r.port} className="border-t border-slate-800"><td className="px-2 py-1.5">出站</td><td className="px-2 font-mono">{r.proto.toUpperCase()} {r.port}</td><td className="px-2 font-mono">{r.cidrs.join(", ")}</td><td className="px-2 text-slate-400">{r.purpose}</td></tr>)
+              : <tr className="border-t border-slate-800"><td className="px-2 py-1.5">出站</td><td className="px-2 font-mono">全部</td><td className="px-2 font-mono">0.0.0.0/0</td><td className="px-2 text-slate-400">不限制</td></tr>}
+          </tbody></table>
+        <div className="text-[11px] text-slate-500 mt-1.5">安全组有状态：入站连接的回包自动放行；VPC DNS 与实例元数据不受安全组限制。</div>
+      </>}
+    </div>}
+
+    {step === 3 && <div>
+      <div className="text-xs text-slate-400 mb-1.5">实例角色（服务器通过它接受 SSM 远程管理、读取 DCV 授权）</div>
+      <Mode value={acc.profile_mode} onChange={v => setAcc({ ...acc, profile_mode: v })} items={[["existing", "使用已有"], ["create", "新建"]]} />
+      {acc.profile_mode === "existing" ? (!accInfo ? <div className="text-slate-500 text-sm">加载中…</div> :
+        <Select className="w-full mb-4" value={acc.profile} onChange={e => setAcc({ ...acc, profile: e.target.value })}><option value="">请选择</option>
+          {[...accInfo.profiles].sort((a, b) => (b.manageable - a.manageable)).map(p => <option key={p.name} value={p.name} disabled={!p.manageable}>{p.name} → {p.role || "无角色"}{!p.manageable ? "（角色名不以 dcv- 开头，平台权限无法使用）" : p.ssm ? "（有 SSM 权限）" : "（缺少 SSM 权限，执行时会自动附加）"}</option>)}</Select>) :
+        <L t="角色名称" hint="创建同名角色与实例配置文件，附加 AmazonSSMManagedInstanceCore；DCV 授权读取权限由平台追加。"><Input className="w-64" value={acc.role_name} onChange={e => setAcc({ ...acc, role_name: e.target.value })} /></L>}
+      <div className="text-xs text-slate-400 mb-1.5 mt-2">密钥对（用于解密 Windows 管理员初始密码；平台日常运维不需要）</div>
+      {!accInfo ? null : <div className="flex flex-wrap items-center gap-2">
+        <Select value={acc.key_name} onChange={e => setAcc({ ...acc, key_name: e.target.value })}><option value="">请选择</option>{accInfo.keys.map(k => <option key={k.name}>{k.name}</option>)}</Select>
+        <span className="text-xs text-slate-500">或新建：</span><Input className="w-40" value={newKey} onChange={e => setNewKey(e.target.value)} /><Btn small onClick={makeKey}>新建并下载私钥</Btn></div>}
+      {acc.key_name && !(accInfo && accInfo.keys.some(k => k.name === acc.key_name)) && <div className="text-xs text-rose-300 mt-1">{region} 中不存在密钥对 {acc.key_name}</div>}
+    </div>}
+
+    {step === 4 && <div className="grid grid-cols-2 gap-5">
+      <div><div className="text-xs text-slate-400 mb-1.5">允许使用的机型（本版本只支持这两种；创建、改机型只能在勾选的机型中选择，平台不会自动更改机型）</div>
+        <div className="space-y-1">{ALL_TYPES().map(t => { const zs = offered[t] || []; return <label key={t} className={`flex items-center gap-2 text-sm px-2 py-1 rounded ${zs.length ? "" : "opacity-40"}`}>
+          <input type="checkbox" disabled={!zs.length && !types.includes(t)} checked={types.includes(t)} onChange={() => setTypes(toggle(types, t))} /><span className="w-28">{t}</span>
+          <span className="text-[11px] text-slate-500 w-20">{zs.length ? `${zs.length} 个可用区` : "本区域不提供"}</span>{zs.length > 0 && <PriceTag region={region} type={t} compact />}</label>; })}</div>
+        <div className="text-[11px] text-slate-500 mt-1">单价为 Windows 按需价格，不含磁盘、公网 IP 与流量。</div></div>
+      <div>
+        <div className="grid grid-cols-2 gap-3 mt-2">
+          <L t="系统盘（GB）"><Input type="number" className="w-full" value={opt.volume_gb} onChange={e => setOpt({ ...opt, volume_gb: e.target.value })} /></L>
+          <L t="后台巡检间隔（分钟，0 关闭）"><Input type="number" className="w-full" value={opt.inspect_interval_min} onChange={e => setOpt({ ...opt, inspect_interval_min: e.target.value })} /></L>
+          <L t="闲置提醒（小时）"><Input type="number" className="w-full" value={opt.idle_hours} onChange={e => setOpt({ ...opt, idle_hours: e.target.value })} /></L></div>
+        <label className="flex items-start gap-2 text-sm mt-1"><input type="checkbox" className="mt-0.5" checked={opt.deploy} onChange={e => setOpt({ ...opt, deploy: e.target.checked })} />
+          <span>部署或更新运行历史记录<div className="text-[11px] text-slate-500">EventBridge 规则把 EC2 状态变化写入 CloudWatch Logs，用于「运行历史」。按量计费，日常费用可忽略。</div></span></label></div>
+    </div>}
+
+    {step === 5 && <div>
+      {!task && <>
+        <div className="text-sm text-slate-400 mb-2">预检结果（新建的资源在执行时创建）：</div>
+        {!pre ? <div className="text-slate-500 text-sm py-4">检查中…</div> : <>
+          {pre.errors.length > 0 && <div className="bg-rose-500/10 border border-rose-500/40 rounded-lg px-3 py-2 text-sm text-rose-200 mb-2">{pre.errors.join("；")}</div>}
+          <CheckList checks={pre.checks} /></>}
+      </>}
+      {task && <div>
+        <div className={`text-sm mb-2 ${task.status === "failed" ? "text-rose-300" : task.status === "success" ? "text-emerald-300" : "text-sky-300"}`}>
+          {task.status === "running" ? "执行中…" : task.status === "success" ? "完成，平台正在重启，稍后自动刷新…" : `失败：${task.error}`}</div>
+        <pre className="bg-slate-950 border border-slate-700 rounded-lg p-3 text-xs whitespace-pre-wrap max-h-96 overflow-auto scrollbar text-slate-300">{task.log.map(l => `${new Date(l.t * 1000).toLocaleTimeString("zh-CN", { hour12: false })}  ${l.msg}`).join("\n")}</pre>
+      </div>}
+    </div>}
+  </Modal>;
+}
+
+// ============================================================
+// 桌面用户：只显示分配给自己的服务器，可开机、关机、重启
+// ============================================================
+function DesktopShell() {
+  const [data, setData] = useState(null); const [pw, setPw] = useState(false); const [acting, setActing] = useState({});
+  const load = useCallback(() => api("/api/my/instances").then(setData).catch(e => fail(e.message)), []);
+  useEffect(() => { api("/api/me").then(m => { if (m.role !== "desktop") { ME = m; localStorage.setItem("dcv_me", JSON.stringify(m)); location.reload(); } }).catch(() => {}); load(); }, [load]);
+  useEffect(() => { const busy = data && data.instances.some(i => ["pending", "stopping"].includes(i.state) || i.busy);
+    const t = setInterval(() => { if (!document.hidden) load(); }, busy ? 4000 : 15000); return () => clearInterval(t); }, [load, data]);
+  const act = async (i, action) => {
+    const zh = { start: "开机", reboot: "重启" }[action];
+    if (action === "reboot" && !await Confirm.ask({ title: `${zh} · ${i.name || i.instance_id}`, message: "重启会断开当前的远程连接，未保存的工作会丢失。确认重启？", okText: zh })) return;
+    setActing(a => ({ ...a, [i.instance_id]: true }));
+    try { await post(`/api/my/instances/${i.instance_id}/power`, { action }); ok(`已提交${zh}，状态稍后更新`); setTimeout(load, 1500); }
+    catch (e) { fail(e.message); } finally { setActing(a => ({ ...a, [i.instance_id]: false })); }
+  };
+  const addr = (i) => i.dcv_url ? i.dcv_url.replace("https://", "").replace(/\/$/, "") : "";
+  return (
+    <div className="min-h-screen">
+      <header className="flex items-center justify-between px-6 py-3.5 border-b border-slate-800 bg-slate-950">
+        <div><div className="font-bold">我的云桌面</div><div className="text-[11px] text-slate-500">DCV 管理平台 · 可开机、重启；关机请联系项目负责人</div></div>
+        <div className="flex items-center gap-4 text-sm"><span className="text-slate-300">{ME && ME.username}</span>
+          {data && data.cognito && <button className="text-xs text-slate-400 hover:text-white" onClick={() => setPw(true)}>修改密码</button>}
+          <button className="text-xs text-slate-400 hover:text-white" onClick={logout}>退出</button><Btn small color="ghost" onClick={load}>刷新</Btn></div>
+      </header>
+      <main className="p-6 max-w-4xl mx-auto space-y-3">
+        {!data ? <div className="text-center text-slate-500 py-16">加载中…</div>
+          : data.instances.length === 0 ? <div className="bg-slate-900 border border-slate-700 rounded-xl p-10 text-center text-slate-400">还没有分配给你的云桌面，请联系 IT 管理员。</div>
+          : data.instances.map(i => { const busy = acting[i.instance_id] || i.busy || ["pending", "stopping", "shutting-down"].includes(i.state);
+            return <div key={i.instance_id} className="bg-slate-900 border border-slate-700 rounded-xl p-4">
+              <div className="flex items-start justify-between gap-4">
+                <div className="min-w-0"><div className="font-medium text-base truncate">{i.name || i.instance_id}</div>
+                  <div className="text-xs text-slate-400 mt-1 flex flex-wrap gap-x-4 gap-y-1"><StateDot state={i.state} /><span>{i.instance_type}{i.gpu ? ` · ${i.gpu}` : ""}</span><span>已运行 {uptimeOf(i)}</span>{i.busy && <span className="text-sky-300">有任务正在执行</span>}</div></div>
+                <div className="flex gap-2 shrink-0">
+                  {i.state === "stopped" && <Btn color="green" disabled={busy} onClick={() => act(i, "start")}>开机</Btn>}
+                  {i.state === "running" && <Btn color="amber" disabled={busy} onClick={() => act(i, "reboot")}>重启</Btn>}
+                  {busy && i.state !== "running" && i.state !== "stopped" && <span className="text-xs text-slate-400 self-center">请稍候…</span>}
+                </div>
+              </div>
+              {i.state === "running" && (addr(i) ? <div className="mt-3 bg-slate-800/40 border border-slate-700 rounded-lg p-3 text-sm flex items-center justify-between">
+                <span>连接地址 <span className="font-mono text-xs text-slate-300 ml-2">{addr(i)}</span></span>
+                <div className="flex gap-2"><Btn small color="ghost" onClick={() => { navigator.clipboard.writeText(addr(i)); ok("已复制"); }}>复制</Btn><a href={i.dcv_url} target="_blank"><Btn small color="blue">浏览器打开</Btn></a></div>
+              </div> : <div className="mt-3 text-xs text-slate-500">开机后正在分配地址，稍后刷新。</div>)}
+              {i.state === "pending" && <div className="mt-3 text-xs text-slate-400">正在开机，通常 1–3 分钟后可以连接。</div>}
+            </div>; })}
+      </main>
+      {pw && <MyPasswordDialog onClose={() => setPw(false)} />}
+    </div>
+  );
+}
+
+function App() {
+  const [authed, setAuthed] = useState(!!TOKEN && !!ME);
+  useEffect(() => { const h = () => setAuthed(false); window.addEventListener("dcv-logout", h); return () => window.removeEventListener("dcv-logout", h); }, []);
+  return <>{authed ? (ME && ME.role === "desktop" ? <DesktopShell /> : <Shell />) : <Login onOk={() => setAuthed(true)} />}<Toasts /><ConfirmHost /></>;
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
